@@ -9,12 +9,11 @@ from app.services.comfyui_service import ComfyUIError, ComfyUIService
 from app.services.model_family import is_shape_mismatch, model_family
 from app.services.comfyui_workflows import (
     DEFAULT_NEGATIVE,
-    H3_IMAGE_MODELS,
-    REAL_PHOTO_LAYOUT_HINT,
-    REAL_PHOTO_PROMPT,
+    h3_still_prompt,
+    h3_still_workflow,
     photoreal_prompt,
     photoreal_workflow,
-    real_photo_workflow,
+    snap_dims,
 )
 
 router = APIRouter(prefix="/comfyui", tags=["comfyui"])
@@ -110,50 +109,107 @@ async def photoreal(req: PhotorealRequest):
             "notes": notes, "outputs": [{"name": p.name, "url": media_url(p)} for p in outputs]}
 
 
-class RealPhotoRequest(BaseModel):
+
+class H3StillRequest(BaseModel):
     image_name: str  # usually the photoreal result
-    layout_image_name: str | None = None  # optional: the three.js snapshot as a layout guide (@Image2)
-    prompt: str | None = None
-    style: str = ""
-    model: str = H3_IMAGE_MODELS[0]
-    size: str = Field("2K", pattern="^(2K|4K)$")
-    aspect_ratio: str = "auto"
+    layout_image_name: str | None = None  # optional second reference: the three.js snapshot
+    labels: list[str] = Field(default_factory=list)
+    extra: str = ""
+    prompt: str | None = None  # full override
+    unet: str | None = None
+    turbo: bool = True
+    megapixels: float = Field(1.0, ge=0.3, le=2.0)
+    steps: int | None = Field(None, ge=1, le=60)
     seed: int | None = None
 
 
-@router.get("/real-photo/defaults")
-def real_photo_defaults():
-    return {"prompt": REAL_PHOTO_PROMPT, "models": H3_IMAGE_MODELS}
+def _pick(options: list[str], *patterns: str) -> str | None:
+    for pat in patterns:
+        for o in options:
+            if pat in o.lower():
+                return o
+    return None
 
 
-@router.post("/real-photo")
-async def real_photo(req: RealPhotoRequest):
-    """Photoreal render -> real-camera photo with the MiniMax H3 Image partner node in ComfyUI."""
-    if not settings.comfy_api_key:
-        raise HTTPException(400, "COMFY_API_KEY is not set in backend\\.env. Create one at https://platform.comfy.org/login")
-    if req.model not in H3_IMAGE_MODELS:
-        raise HTTPException(400, f"model must be one of {H3_IMAGE_MODELS}")
+async def _h3_models(svc: ComfyUIService) -> dict:
+    """Find the local MiniMax H3 model files from ComfyUI's loader dropdowns."""
+    unets = [u for u in await svc.combo("UNETLoader", "unet_name") if "minimax_h3" in u.lower()]
+    clips = [c for c in await svc.combo("CLIPLoader", "clip_name") if "minimax" in c.lower()]
+    vaes = await svc.combo("VAELoader", "vae_name")
+    loras = await svc.combo("LoraLoaderModelOnly", "lora_name")
+    return {
+        "available": await svc.has_node("MiniMaxH3ReferenceToVideo"),
+        "unets": unets,
+        "unet": _pick(unets, "ref2va_pruned_int8", "ref2va"),
+        "clip": _pick(clips, "minimax"),
+        "video_vae": _pick(vaes, "minimax_h3_video_vae_int8", "minimax_h3_video_vae"),
+        "audio_vae": _pick(vaes, "minimax_h3_audio_vae"),
+        "turbo_lora": _pick(loras, "minimax_h3_ref2v_turbo"),
+    }
+
+
+@router.get("/h3-still/options")
+async def h3_still_options():
+    svc = ComfyUIService()
+    m = await _h3_models(svc)
+    m["prompt"] = h3_still_prompt([])
+    return m
+
+
+@router.post("/h3-still")
+async def h3_still(req: H3StillRequest):
+    """Photoreal image -> real-camera still with local MiniMax H3 (ref2v clip, one frame kept)."""
+    svc = ComfyUIService()
+    m = await _h3_models(svc)
+    if not m["available"]:
+        raise HTTPException(400, "Your ComfyUI has no MiniMaxH3ReferenceToVideo node. Update ComfyUI.")
+    unet = req.unet if req.unet in m["unets"] else m["unet"]
+    missing = [k for k in ("clip", "video_vae") if not m[k]] + ([] if unet else ["ref2va UNET"])
+    if missing:
+        raise HTTPException(400, f"Can't find MiniMax H3 model files in ComfyUI: {', '.join(missing)}")
     source = stored_image(req.image_name)
     layout = stored_image(req.layout_image_name) if req.layout_image_name else None
-    prompt = (req.prompt or REAL_PHOTO_PROMPT).strip()
-    if layout and "@Image2" not in prompt:
-        prompt += REAL_PHOTO_LAYOUT_HINT
-    if req.style.strip():
-        prompt += " " + req.style.strip()
+    prompt = (req.prompt or h3_still_prompt(req.labels, req.extra)).strip()
+    if layout and "second reference" not in prompt:
+        prompt += " Use the second reference only for where things sit; ignore its flat 3D look."
 
-    svc = ComfyUIService()
-    if not await svc.has_node("MinimaxH3ImageNode"):
-        raise HTTPException(400, "Your ComfyUI doesn't have the MiniMax H3 Image node. Update ComfyUI (Desktop: Help > Check for updates) and try again.")
+    from PIL import Image  # pillow is in requirements
+
+    with Image.open(source) as im:
+        width, height = snap_dims(*im.size, megapixels=req.megapixels)
     try:
         src_name = await svc.upload_image(source)
         layout_name = await svc.upload_image(layout) if layout else None
-        workflow = real_photo_workflow(image_name=src_name, prompt=prompt, layout_image_name=layout_name,
-                                       model=req.model, size=req.size, aspect_ratio=req.aspect_ratio, seed=req.seed)
-        outputs = await svc.run_workflow(workflow, settings.images_dir, extra_data={"api_key_comfy_org": settings.comfy_api_key})
+        workflow = h3_still_workflow(
+            image_name=src_name, layout_image_name=layout_name, prompt=prompt, width=width, height=height,
+            unet=unet, clip=m["clip"], video_vae=m["video_vae"], audio_vae=m["audio_vae"],
+            turbo_lora=m["turbo_lora"] if req.turbo else None, steps=req.steps, seed=req.seed,
+        )
+        outputs = await svc.run_workflow(workflow, settings.images_dir)
     except ComfyUIError as e:
         raise HTTPException(502, str(e)) from e
     except Exception as e:
         raise HTTPException(502, f"ComfyUI at {svc.base_url}: {e}") from e
     if not outputs:
         raise HTTPException(502, "ComfyUI finished without saving an image")
-    return {"prompt": prompt, "model": req.model, "outputs": [{"name": p.name, "url": media_url(p)} for p in outputs]}
+    return {"prompt": prompt, "width": width, "height": height, "unet": unet,
+            "turbo": bool(req.turbo and m["turbo_lora"]), "seed": workflow["9"]["inputs"]["noise_seed"],
+            "outputs": [{"name": p.name, "url": media_url(p)} for p in outputs]}
+
+
+@router.post("/h3-still/workflow")
+async def h3_still_workflow_file(req: H3StillRequest):
+    """The same workflow, images already uploaded, to open in ComfyUI and inspect or tweak."""
+    svc = ComfyUIService()
+    m = await _h3_models(svc)
+    source = stored_image(req.image_name)
+    from PIL import Image
+
+    with Image.open(source) as im:
+        width, height = snap_dims(*im.size, megapixels=req.megapixels)
+    src_name = await svc.upload_image(source)
+    return h3_still_workflow(
+        image_name=src_name, prompt=(req.prompt or h3_still_prompt(req.labels, req.extra)), width=width, height=height,
+        unet=req.unet if req.unet in m["unets"] else m["unet"], clip=m["clip"], video_vae=m["video_vae"],
+        audio_vae=m["audio_vae"], turbo_lora=m["turbo_lora"] if req.turbo else None, steps=req.steps, seed=req.seed,
+    )

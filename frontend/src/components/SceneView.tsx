@@ -10,6 +10,8 @@ export interface SceneHandle {
   snapshot: () => Promise<Blob>;
   /** Same view as a depth map (near = white, far = black), for a depth ControlNet. */
   depthPass: () => Promise<Blob>;
+  /** Move the camera inside the room at eye level (and close the top with a ceiling) so captures read as a real interior. */
+  eyeLevel: () => void;
   /** Orbit the camera once around the target and return JPEG frames. */
   captureTurntable: (frames: number, onProgress?: (i: number) => void) => Promise<Blob[]>;
 }
@@ -124,8 +126,61 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
 
     handleRef.current = {
       snapshot: async () => {
+        // Hide the helper grid so it doesn't end up in the image (it makes renders read as a miniature).
+        const hidden: THREE.Object3D[] = [];
+        scene.traverse((o) => {
+          if ((o as THREE.GridHelper).isLineSegments && o.visible) {
+            o.visible = false;
+            hidden.push(o);
+          }
+        });
+        try {
+          gl.render(scene, camera);
+          return await toBlob('image/png');
+        } finally {
+          hidden.forEach((o) => (o.visible = true));
+        }
+      },
+      eyeLevel: () => {
+        const group = root.current;
+        if (!group) return;
+        // Use walls/floor to find the room; fall back to everything.
+        const roomBox = new THREE.Box3();
+        group.children.forEach((g) => {
+          if (['wall', 'floor'].includes(g.userData.kind)) roomBox.expandByObject(g);
+        });
+        const box = roomBox.isEmpty() ? new THREE.Box3().setFromObject(group) : roomBox;
+        if (box.isEmpty()) return;
+        const height = Math.max(2.4, box.max.y);
+        if (!group.getObjectByName('__auto_ceiling') && !group.children.some((g) => g.userData.kind === 'ceiling')) {
+          const size = box.getSize(new THREE.Vector3());
+          const ceil = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x, 0.05, size.z),
+            new THREE.MeshStandardMaterial({ color: '#f2efe9', roughness: 0.95 }),
+          );
+          ceil.name = '__auto_ceiling';
+          ceil.userData.kind = 'ceiling';
+          ceil.position.set((box.min.x + box.max.x) / 2, height + 0.025, (box.min.z + box.max.z) / 2);
+          ceil.receiveShadow = true;
+          group.add(ceil);
+        }
+        // Stand just inside the open (front, +z) side at eye level, looking at the back wall.
+        const cx = (box.min.x + box.max.x) / 2;
+        const cam = new THREE.Vector3(cx, 1.5, box.max.z + 0.05);
+        const target = new THREE.Vector3(cx, 1.25, box.min.z);
+        const c = controls.current;
+        if (c) {
+          c.autoRotate = false;
+          c.target.copy(target);
+        }
+        if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
+          (camera as THREE.PerspectiveCamera).fov = 72; // roughly a 24 mm lens: what a real-estate photographer uses
+          camera.updateProjectionMatrix();
+        }
+        camera.position.copy(cam);
+        camera.lookAt(target);
+        c?.update();
         gl.render(scene, camera);
-        return toBlob('image/png');
       },
       depthPass: async () => {
         const group = root.current;

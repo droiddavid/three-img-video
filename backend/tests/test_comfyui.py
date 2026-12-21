@@ -119,28 +119,52 @@ def test_photoreal_skips_mismatched_controlnet_and_retries_on_shape_error(monkey
     assert runs == [True, False] and r.json()["used_controlnet"] is False and r.json()["notes"]
 
 
-def test_real_photo_workflow_uses_dotted_dynamic_inputs():
-    from app.services.comfyui_workflows import real_photo_workflow
 
-    wf = real_photo_workflow(image_name="photo.png", prompt="p", layout_image_name="snap.png", seed=7)
-    h3 = wf["2"]["inputs"]
-    assert wf["2"]["class_type"] == "MinimaxH3ImageNode"
-    assert h3["size"] == "2K" and h3["size.aspect_ratio"] == "auto"
-    assert h3["images.image_1"] == ["1", 0] and h3["images.image_2"] == ["4", 0]
+def test_h3_still_workflow_matches_davids_graph():
+    from app.services.comfyui_workflows import h3_still_workflow, snap_dims
+
+    w, h = snap_dims(1280, 824)
+    assert w % 32 == 0 and h % 32 == 0 and abs(w / h - 1280 / 824) < 0.05
+    wf = h3_still_workflow(image_name="p.png", prompt="x", width=w, height=h, unet="minimax_h3_ref2va.safetensors",
+                           clip="qwen3vl_minimax.safetensors", video_vae="vv", audio_vae="av",
+                           turbo_lora="turbo.safetensors", layout_image_name="s.png", length=60, seed=1)
+    ref = wf["7"]["inputs"]
+    assert wf["7"]["class_type"] == "MiniMaxH3ReferenceToVideo"
+    assert ref["ref_images.ref_image_0"] == ["1", 0] and ref["ref_images.ref_image_1"] == ["16", 0]
+    assert (ref["length"] - 5) % 17 == 0 and wf["14"]["inputs"]["batch_index"] < ref["length"]
+    assert wf["10"]["inputs"]["steps"] == 4 and wf["10"]["inputs"]["model"] == ["3", 0]
+    assert wf["4"]["inputs"]["type"] == "minimax"
     _check_links(wf)
 
+    no_turbo = h3_still_workflow(image_name="p.png", prompt="x", width=w, height=h, unet="u", clip="c",
+                                 video_vae="v", audio_vae=None, turbo_lora=None)
+    assert "3" not in no_turbo and no_turbo["11"]["inputs"]["model"] == ["2", 0] and no_turbo["10"]["inputs"]["steps"] == 20
+    _check_links(no_turbo)
 
-def test_real_photo_route_sends_api_key(monkeypatch):
+
+def test_h3_still_route_picks_local_models(monkeypatch):
     from fastapi.testclient import TestClient
+    from PIL import Image
 
     from app.api.routes import comfyui as route
     from app.core.config import settings
     from app.main import app
 
     seen = {}
+    combos = {
+        ("UNETLoader", "unet_name"): ["flux.safetensors", "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+                                      "minimax_h3_ref2va_pruned_int8_convrot.safetensors"],
+        ("CLIPLoader", "clip_name"): ["umt5.safetensors", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"],
+        ("VAELoader", "vae_name"): ["minimax_h3_audio_vae_fp32.safetensors", "minimax_h3_video_vae_fp16.safetensors",
+                                    "minimax_h3_video_vae_int8_convrot.safetensors"],
+        ("LoraLoaderModelOnly", "lora_name"): ["minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"],
+    }
 
     class FakeService:
         base_url = "http://comfy.test"
+
+        async def combo(self, node, field):
+            return combos[(node, field)]
 
         async def has_node(self, name):
             return True
@@ -148,21 +172,19 @@ def test_real_photo_route_sends_api_key(monkeypatch):
         async def upload_image(self, path):
             return path.name
 
-        async def run_workflow(self, wf, dest, *a, extra_data=None):
-            seen.update(wf=wf, extra=extra_data)
-            out = settings.images_dir / "comfy_real.png"
+        async def run_workflow(self, wf, dest, *a, **k):
+            seen["wf"] = wf
+            out = settings.images_dir / "comfy_h3.png"
             out.write_bytes(b"png")
             return [out]
 
     monkeypatch.setattr(route, "ComfyUIService", FakeService)
-    (settings.images_dir / "photo.png").write_bytes(b"png")
-    client = TestClient(app)
-
-    monkeypatch.setattr(settings, "comfy_api_key", "")
-    assert client.post("/api/comfyui/real-photo", json={"image_name": "photo.png"}).status_code == 400
-
-    monkeypatch.setattr(settings, "comfy_api_key", "comfyui-test")
-    r = client.post("/api/comfyui/real-photo", json={"image_name": "photo.png", "style": "golden hour"})
+    Image.new("RGB", (1280, 824)).save(settings.images_dir / "photo.png")
+    r = TestClient(app).post("/api/comfyui/h3-still", json={"image_name": "photo.png", "labels": ["Sofa", "Window"]})
     assert r.status_code == 200, r.text
-    assert seen["extra"] == {"api_key_comfy_org": "comfyui-test"}
-    assert "golden hour" in seen["wf"]["2"]["inputs"]["prompt"]
+    wf = seen["wf"]
+    assert wf["2"]["inputs"]["unet_name"] == "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    assert wf["4"]["inputs"]["clip_name"] == "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+    assert wf["5"]["inputs"]["vae_name"] == "minimax_h3_video_vae_int8_convrot.safetensors"
+    assert wf["3"]["inputs"]["lora_name"].startswith("minimax_h3_ref2v_turbo")
+    assert "Sofa, Window" in wf["7"]["inputs"]["prompt"]

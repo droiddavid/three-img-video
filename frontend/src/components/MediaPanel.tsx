@@ -2,7 +2,7 @@ import { useState, type RefObject } from 'react';
 import { api, errorText, type MediaFile, type Status } from '../services/api';
 import type { SceneHandle } from './SceneView';
 import PhotorealPanel from './PhotorealPanel';
-import RealPhotoPanel from './RealPhotoPanel';
+import H3StillPanel from './H3StillPanel';
 import type { SceneSpec } from '../types/scene';
 
 interface Props {
@@ -110,10 +110,11 @@ export default function MediaPanel({ status, sceneRef, defaultPrompt, spec }: Pr
         onResult={(result, snapshot) => setPhotoreal({ result, snapshot })}
       />
 
-      <RealPhotoPanel
+      <H3StillPanel
         online={!!status?.comfyui.online}
         source={photoreal?.result ?? null}
         layout={photoreal?.snapshot ?? null}
+        labels={spec.objects.filter((o) => !['floor', 'wall', 'ceiling'].includes(o.kind)).map((o) => o.label || o.kind)}
         busy={!!busy}
         setBusy={setBusy}
         onOutput={(o, source) => add({ ...o, kind: 'image', source })}

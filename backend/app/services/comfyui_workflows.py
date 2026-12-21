@@ -68,50 +68,87 @@ def photoreal_workflow(
     return wf
 
 
-H3_IMAGE_MODELS = ["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"]
 
-REAL_PHOTO_PROMPT = (
-    "Re-photograph @Image1 as a genuine real-world photograph taken on location with a full-frame DSLR camera, "
-    "35mm lens, f/4, ISO 400, natural daylight from the windows. Keep the same room, camera angle, layout, furniture, "
-    "colours and materials as @Image1. It must be indistinguishable from a real photo: real fabric weave, wood grain, "
-    "wall texture and small everyday imperfections, natural light falloff, soft realistic shadows and bounce light, "
-    "subtle lens vignetting, slight sensor grain, true-to-life white balance. "
-    "Absolutely no 3D render, CGI, video-game, plastic, clay or illustrated look."
+# ---------------------------------------------------------------------------
+# Local MiniMax H3 (open weights, runs inside ComfyUI, no account needed).
+# Mirrors David's "Minimax H3 Ref 2 Img 2 Video" workflow: ref2va UNET + turbo LoRA,
+# a short clip conditioned on the photoreal image, and one frame saved as the still.
+# ---------------------------------------------------------------------------
+
+H3_STILL_PROMPT = (
+    "Photorealistic film still, a real interior photograph taken on location with a full-frame camera, 24mm lens, "
+    "at eye level from inside the room, natural daylight through the window. The same room as the first reference: "
+    "same furniture in the same places, same colours and materials{objects}. Walls, floor and ceiling enclose the frame; "
+    "nothing outside the room is visible. Real wooden floorboards with grain, real fabric weave, painted wall texture, small everyday imperfections, "
+    "natural light falloff, soft realistic shadows, subtle sensor grain, true-to-life white balance. "
+    "Static camera, no camera movement, nothing moves. One continuous shot. No people. Silence. "
+    "It must look like the real world, not a 3D render, not CGI, not a video game, not a miniature or dollhouse."
 )
 
-REAL_PHOTO_LAYOUT_HINT = " Use @Image2 only as a guide for where each object sits; do not copy its flat 3D look."
+
+def h3_still_prompt(labels: list[str], extra: str = "") -> str:
+    things = ", ".join(dict.fromkeys(l for l in labels if l))
+    p = H3_STILL_PROMPT.format(objects=f" ({things})" if things else "")
+    return p + (" " + extra.strip() if extra.strip() else "")
 
 
-def real_photo_workflow(
+def snap_dims(w: int, h: int, megapixels: float = 1.0, multiple: int = 32) -> tuple[int, int]:
+    """Keep the source aspect ratio at ~megapixels, rounded to the node's step."""
+    import math
+
+    scale = math.sqrt(megapixels * 1024 * 1024 / (w * h))
+    return max(multiple, round(w * scale / multiple) * multiple), max(multiple, round(h * scale / multiple) * multiple)
+
+
+def h3_still_workflow(
     *,
     image_name: str,
     prompt: str,
+    width: int,
+    height: int,
+    unet: str,
+    clip: str,
+    video_vae: str,
+    audio_vae: str | None,
+    turbo_lora: str | None,
     layout_image_name: str | None = None,
-    model: str = H3_IMAGE_MODELS[0],
-    size: str = "2K",
-    aspect_ratio: str = "auto",
+    steps: int | None = None,
+    length: int = 56,
+    frame_index: int = 24,
     seed: int | None = None,
 ) -> dict:
-    """MiniMax H3 Image (ComfyUI partner node) edit: photoreal render -> real-camera photo.
-    Dynamic inputs use ComfyUI's dotted API names (size.aspect_ratio, images.image_1)."""
-    seed = random.randint(0, 2_147_483_647) if seed is None else seed
-    h3: dict = {
-        "model": model,
-        "prompt": prompt,
-        "size": size,
-        "enhance_prompt": True,
-        "seed": seed,
-        "images.image_1": ["1", 0],
-    }
-    if size == "custom":
-        raise ValueError("custom size is not supported here; use 2K or 4K")
-    h3["size.aspect_ratio"] = aspect_ratio
+    seed = random.randint(0, 2**48) if seed is None else seed
+    steps = steps or (4 if turbo_lora else 20)
+    length = max(5, length - ((length - 5) % 17))  # node needs 5 + 17k frames
+    frame_index = min(frame_index, length - 1)
+    model_ref = ["3", 0]
     wf: dict = {
         "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
-        "2": {"class_type": "MinimaxH3ImageNode", "inputs": h3},
-        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "three_img_video/realphoto"}},
+        "2": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "4": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "minimax", "device": "default"}},
+        "5": {"class_type": "VAELoader", "inputs": {"vae_name": video_vae}},
+        "7": {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": {
+            "clip": ["4", 0], "vae": ["5", 0], "prompt": prompt,
+            "width": width, "height": height, "length": length, "ref_image_size": "match",
+            "ref_images.ref_image_0": ["1", 0]}},
+        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
+        "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "12": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["9", 0], "guider": ["11", 0], "sampler": ["8", 0], "sigmas": ["10", 0], "latent_image": ["7", 1]}},
+        "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["5", 0]}},
+        "14": {"class_type": "ImageFromBatch", "inputs": {"image": ["13", 0], "batch_index": frame_index, "length": 1}},
+        "15": {"class_type": "SaveImage", "inputs": {"images": ["14", 0], "filename_prefix": "three_img_video/h3_still"}},
     }
+    if turbo_lora:
+        wf["3"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["2", 0], "lora_name": turbo_lora, "strength_model": 1.0}}
+    else:
+        model_ref = ["2", 0]
+    if audio_vae:
+        wf["6"] = {"class_type": "VAELoader", "inputs": {"vae_name": audio_vae}}
+        wf["7"]["inputs"]["audio_vae"] = ["6", 0]
     if layout_image_name:
-        wf["4"] = {"class_type": "LoadImage", "inputs": {"image": layout_image_name}}
-        h3["images.image_2"] = ["4", 0]
+        wf["16"] = {"class_type": "LoadImage", "inputs": {"image": layout_image_name}}
+        wf["7"]["inputs"]["ref_images.ref_image_1"] = ["16", 0]
+    wf["10"] = {"class_type": "BasicScheduler", "inputs": {"model": model_ref, "scheduler": "simple", "steps": steps, "denoise": 1.0}}
+    wf["11"] = {"class_type": "BasicGuider", "inputs": {"model": model_ref, "conditioning": ["7", 0]}}
     return wf

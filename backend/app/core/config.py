@@ -17,9 +17,7 @@ class Settings(BaseSettings):
 
     # ComfyUI (image workflows)
     comfyui_url: str = "http://127.0.0.1:8000"  # ComfyUI Desktop default; the portable/git install uses 8188
-    comfyui_timeout_s: float = 900.0
-    # Comfy account API key (platform.comfy.org) for partner nodes such as MiniMax H3 Image. Uses your Comfy credits.
-    comfy_api_key: str = ""
+    comfyui_timeout_s: float = 1800.0  # first H3 run loads ~40 GB of models
 
     # MiniMax (image -> video). Set MINIMAX_VIDEO_MODEL to the H3 model id once it is on your account.
     minimax_api_key: str = ""

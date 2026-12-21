@@ -19,9 +19,29 @@ export interface ComfyOptions {
   online: boolean;
   checkpoints: ModelInfo[];
   controlnets: ModelInfo[];
-  minimax_h3_image?: boolean;
-  comfy_api_key_set?: boolean;
   error?: string;
+}
+
+export interface H3Options {
+  available: boolean;
+  unets: string[];
+  unet: string | null;
+  clip: string | null;
+  video_vae: string | null;
+  audio_vae: string | null;
+  turbo_lora: string | null;
+  prompt: string;
+}
+
+export interface H3StillRequest {
+  image_name: string;
+  layout_image_name?: string | null;
+  labels: string[];
+  extra: string;
+  prompt?: string | null;
+  unet?: string | null;
+  turbo: boolean;
+  megapixels: number;
 }
 
 /** family is guessed from the file name: sdxl, sd15, flux, sd3 or unknown. */
@@ -97,10 +117,13 @@ export const api = {
   photoreal: (req: PhotorealRequest) =>
     http.post<{ prompt: string; seed: number; used_controlnet: boolean; notes: string[]; outputs: MediaFile[] }>('/comfyui/photoreal', req, { timeout: 20 * 60_000 }).then((r) => r.data),
 
-  realPhotoDefaults: () => http.get<{ prompt: string; models: string[] }>('/comfyui/real-photo/defaults').then((r) => r.data),
+  h3Options: () => http.get<H3Options>('/comfyui/h3-still/options').then((r) => r.data),
 
-  realPhoto: (req: { image_name: string; layout_image_name?: string | null; prompt?: string | null; style?: string; model: string; size: string }) =>
-    http.post<{ prompt: string; model: string; outputs: MediaFile[] }>('/comfyui/real-photo', req, { timeout: 20 * 60_000 }).then((r) => r.data),
+  h3Still: (req: H3StillRequest) =>
+    http.post<{ prompt: string; width: number; height: number; unet: string; turbo: boolean; seed: number; outputs: MediaFile[] }>(
+      '/comfyui/h3-still', req, { timeout: 40 * 60_000 }).then((r) => r.data),
+
+  h3StillWorkflow: (req: H3StillRequest) => http.post<Record<string, unknown>>('/comfyui/h3-still/workflow', req).then((r) => r.data),
 
   comfyuiRun: (workflow: unknown, imageName: string | null, prompt: string) =>
     http.post<{ outputs: MediaFile[] }>('/comfyui/run', { workflow, image_name: imageName, prompt }, { timeout: 20 * 60_000 }).then((r) => r.data),

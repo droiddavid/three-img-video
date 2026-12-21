@@ -79,7 +79,7 @@ To change the backend port, edit `PORT` in `backend\.env` and the two URLs in `f
 | ffmpeg | `POST /api/video/turntable` | 150 frames captured in the browser, encoded to H.264 MP4 at 30 fps |
 | MiniMax | `POST /api/minimax/video`, `GET /api/minimax/video/{task_id}` | image-to-video from the latest snapshot. `MINIMAX_VIDEO_MODEL` defaults to `MiniMax-Hailuo-2.3`; set it to the H3 model id when your account has it |
 | ComfyUI | `POST /api/comfyui/photoreal`, `GET /api/comfyui/options` | built-in photoreal workflow: the three.js snapshot is run through img2img with your checkpoint, and a depth pass rendered by three.js drives a depth ControlNet if you pick one. `COMFYUI_URL` defaults to 8000 (ComfyUI Desktop); portable installs use 8188 |
-| MiniMax H3 Image (via ComfyUI) | `POST /api/comfyui/real-photo` | re-shoots the photoreal image as a real-camera photo with ComfyUI's MiniMax H3 Image partner node. Needs `COMFY_API_KEY` (platform.comfy.org) and Comfy credits, and a ComfyUI recent enough to have the node |
+| MiniMax H3 (local, in ComfyUI) | `POST /api/comfyui/h3-still`, `GET /api/comfyui/h3-still/options` | re-shoots the photoreal image as a real-camera photo with your local MiniMax H3 weights: a short static ref2v clip (ref2va UNET + turbo LoRA, like the "Minimax H3 Ref 2 Img 2 Video" workflow) with one frame kept. Model files are found automatically. No account or API key |
 | ComfyUI (custom) | `POST /api/comfyui/run` | paste an API-format workflow; `{{input_image}}` and `{{prompt}}` are filled in |
 
 `GET /api/status` reports what is reachable; the UI shows it as dots.

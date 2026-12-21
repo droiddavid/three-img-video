@@ -41,12 +41,13 @@ export default function PhotorealPanel({ online, spec, sceneRef, busy, setBusy, 
   const [strength, setStrength] = useState<number>(saved.strength ?? 0.7);
   const [steps, setSteps] = useState<number>(saved.steps ?? 30);
   const [cfg, setCfg] = useState<number>(saved.cfg ?? 6);
+  const [eyeLevel, setEyeLevel] = useState<boolean>(saved.eyeLevel ?? true);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{ before: string; depth?: string; after: string; prompt: string; seed: number } | null>(null);
 
   useEffect(() => {
-    localStorage.setItem(LS, JSON.stringify({ checkpoint, controlnet, style, denoise, strength, steps, cfg }));
-  }, [checkpoint, controlnet, style, denoise, strength, steps, cfg]);
+    localStorage.setItem(LS, JSON.stringify({ checkpoint, controlnet, style, denoise, strength, steps, cfg, eyeLevel }));
+  }, [checkpoint, controlnet, style, denoise, strength, steps, cfg, eyeLevel]);
 
   useEffect(() => {
     if (!online) return;
@@ -73,6 +74,10 @@ export default function PhotorealPanel({ online, spec, sceneRef, busy, setBusy, 
     setNotes([]);
     try {
       setBusy('Capturing snapshot…');
+      if (eyeLevel) {
+        sceneRef.current!.eyeLevel();
+        await new Promise((r) => requestAnimationFrame(() => r(null)));
+      }
       const snap = await api.saveSnapshot(await sceneRef.current!.snapshot());
       let depth: MediaFile | null = null;
       const useCn = controlnet && controlnet !== 'none';
@@ -125,6 +130,11 @@ export default function PhotorealPanel({ online, spec, sceneRef, busy, setBusy, 
       {controlnets.length > 0 && !usableCns.some((c) => /depth/i.test(c.name)) && (
         <p className="hint">No {FAMILY_LABEL[ckptFamily]} depth ControlNet found. Without one, keep denoise around 0.45 to hold the layout.</p>
       )}
+
+      <label className="check">
+        <input type="checkbox" checked={eyeLevel} onChange={(e) => setEyeLevel(e.target.checked)} />
+        Shoot from inside the room at eye level (adds a ceiling; avoids the dollhouse look)
+      </label>
 
       <label>Style</label>
       <textarea rows={2} value={style} onChange={(e) => setStyle(e.target.value)} />

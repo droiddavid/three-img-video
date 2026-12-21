@@ -62,8 +62,6 @@ class ComfyUIService:
                     "online": True,
                     "checkpoints": [{"name": n, "family": model_family(n)} for n in ckpts],
                     "controlnets": [{"name": n, "family": model_family(n)} for n in cns],
-                    "minimax_h3_image": await self.has_node("MinimaxH3ImageNode"),
-                    "comfy_api_key_set": bool(settings.comfy_api_key),
                 }
         except httpx.HTTPError as e:
             return {"online": False, "error": str(e), "checkpoints": [], "controlnets": []}
@@ -111,6 +109,25 @@ class ComfyUIService:
                         out.write_bytes(r.content)
                         saved.append(out)
         return saved
+
+    async def combo(self, node: str, field: str) -> list[str]:
+        """Options of a dropdown input (e.g. model files), [] if the node or ComfyUI isn't there."""
+        try:
+            async with self._client(15) as c:
+                r = await c.get(f"/object_info/{node}")
+        except httpx.HTTPError:
+            return []
+        if r.status_code != 200:
+            return []
+        spec = r.json().get(node, {}).get("input", {})
+        spec = spec.get("required", {}).get(field) or spec.get("optional", {}).get(field)
+        if not spec:
+            return []
+        if isinstance(spec[0], list):
+            return spec[0]
+        if len(spec) > 1 and isinstance(spec[1], dict):
+            return spec[1].get("options", [])
+        return []
 
     async def has_node(self, class_type: str) -> bool:
         try:
