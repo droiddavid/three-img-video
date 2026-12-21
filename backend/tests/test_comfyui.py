@@ -117,3 +117,52 @@ def test_photoreal_skips_mismatched_controlnet_and_retries_on_shape_error(monkey
         "checkpoint": "mymodel.safetensors", "controlnet": "mydepth.safetensors"})
     assert r.status_code == 200, r.text
     assert runs == [True, False] and r.json()["used_controlnet"] is False and r.json()["notes"]
+
+
+def test_real_photo_workflow_uses_dotted_dynamic_inputs():
+    from app.services.comfyui_workflows import real_photo_workflow
+
+    wf = real_photo_workflow(image_name="photo.png", prompt="p", layout_image_name="snap.png", seed=7)
+    h3 = wf["2"]["inputs"]
+    assert wf["2"]["class_type"] == "MinimaxH3ImageNode"
+    assert h3["size"] == "2K" and h3["size.aspect_ratio"] == "auto"
+    assert h3["images.image_1"] == ["1", 0] and h3["images.image_2"] == ["4", 0]
+    _check_links(wf)
+
+
+def test_real_photo_route_sends_api_key(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.api.routes import comfyui as route
+    from app.core.config import settings
+    from app.main import app
+
+    seen = {}
+
+    class FakeService:
+        base_url = "http://comfy.test"
+
+        async def has_node(self, name):
+            return True
+
+        async def upload_image(self, path):
+            return path.name
+
+        async def run_workflow(self, wf, dest, *a, extra_data=None):
+            seen.update(wf=wf, extra=extra_data)
+            out = settings.images_dir / "comfy_real.png"
+            out.write_bytes(b"png")
+            return [out]
+
+    monkeypatch.setattr(route, "ComfyUIService", FakeService)
+    (settings.images_dir / "photo.png").write_bytes(b"png")
+    client = TestClient(app)
+
+    monkeypatch.setattr(settings, "comfy_api_key", "")
+    assert client.post("/api/comfyui/real-photo", json={"image_name": "photo.png"}).status_code == 400
+
+    monkeypatch.setattr(settings, "comfy_api_key", "comfyui-test")
+    r = client.post("/api/comfyui/real-photo", json={"image_name": "photo.png", "style": "golden hour"})
+    assert r.status_code == 200, r.text
+    assert seen["extra"] == {"api_key_comfy_org": "comfyui-test"}
+    assert "golden hour" in seen["wf"]["2"]["inputs"]["prompt"]

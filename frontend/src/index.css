@@ -64,3 +64,9 @@ button.primary:hover:not(:disabled) { background: #f09a4b; }
 .before-after figcaption { font-size: 11px; color: var(--muted); }
 .before-after .hint { grid-column: 1 / -1; }
 .warn { color: #ffcc80; font-size: 12px; margin: 4px 0; }
+button.linklike { background: none; border: none; color: var(--accent); padding: 2px 0; text-align: left; }
+button.linklike:hover:not(:disabled) { background: none; text-decoration: underline; }
+.photoreal label select { margin-top: 2px; }
+.photoreal > button, .photoreal > label { display: block; }
+.photoreal > button:not(.linklike) { width: 100%; }
+.photoreal > label { margin-top: 6px; }

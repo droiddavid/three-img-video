@@ -10,6 +10,7 @@ interface Props {
   busy: boolean;
   setBusy: (label: string | null) => void;
   onOutput: (file: MediaFile, source: string) => void;
+  onResult?: (photoreal: MediaFile, snapshot: MediaFile) => void;
 }
 
 const LS = 'photoreal-settings';
@@ -28,7 +29,7 @@ function guessControlnet(list: ModelInfo[], ckptFamily: string) {
 
 const FAMILY_LABEL: Record<string, string> = { sdxl: 'SDXL', sd15: 'SD 1.5', flux: 'Flux', sd3: 'SD3', unknown: '?' };
 
-export default function PhotorealPanel({ online, spec, sceneRef, busy, setBusy, onOutput }: Props) {
+export default function PhotorealPanel({ online, spec, sceneRef, busy, setBusy, onOutput, onResult }: Props) {
   const saved = JSON.parse(localStorage.getItem(LS) ?? '{}');
   const [checkpoints, setCheckpoints] = useState<ModelInfo[]>([]);
   const [controlnets, setControlnets] = useState<ModelInfo[]>([]);
@@ -93,6 +94,7 @@ export default function PhotorealPanel({ online, spec, sceneRef, busy, setBusy, 
       const out = res.outputs[0];
       setResult({ before: snap.url, depth: depth?.url, after: out.url, prompt: res.prompt, seed: res.seed });
       setNotes(res.notes ?? []);
+      onResult?.(out, snap);
       res.outputs.forEach((o) => onOutput(o, 'Photoreal (ComfyUI)'));
     } catch (e) {
       setError(errorText(e));

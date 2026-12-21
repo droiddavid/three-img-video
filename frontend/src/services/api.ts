@@ -15,6 +15,15 @@ export interface MediaFile {
   url: string;
 }
 
+export interface ComfyOptions {
+  online: boolean;
+  checkpoints: ModelInfo[];
+  controlnets: ModelInfo[];
+  minimax_h3_image?: boolean;
+  comfy_api_key_set?: boolean;
+  error?: string;
+}
+
 /** family is guessed from the file name: sdxl, sd15, flux, sd3 or unknown. */
 export interface ModelInfo {
   name: string;
@@ -83,10 +92,15 @@ export const api = {
   minimaxStatus: (taskId: string) => http.get<{ status: string; url?: string }>(`/minimax/video/${taskId}`).then((r) => r.data),
 
   comfyuiOptions: () =>
-    http.get<{ online: boolean; checkpoints: ModelInfo[]; controlnets: ModelInfo[]; error?: string }>('/comfyui/options').then((r) => r.data),
+    http.get<ComfyOptions>('/comfyui/options').then((r) => r.data),
 
   photoreal: (req: PhotorealRequest) =>
     http.post<{ prompt: string; seed: number; used_controlnet: boolean; notes: string[]; outputs: MediaFile[] }>('/comfyui/photoreal', req, { timeout: 20 * 60_000 }).then((r) => r.data),
+
+  realPhotoDefaults: () => http.get<{ prompt: string; models: string[] }>('/comfyui/real-photo/defaults').then((r) => r.data),
+
+  realPhoto: (req: { image_name: string; layout_image_name?: string | null; prompt?: string | null; style?: string; model: string; size: string }) =>
+    http.post<{ prompt: string; model: string; outputs: MediaFile[] }>('/comfyui/real-photo', req, { timeout: 20 * 60_000 }).then((r) => r.data),
 
   comfyuiRun: (workflow: unknown, imageName: string | null, prompt: string) =>
     http.post<{ outputs: MediaFile[] }>('/comfyui/run', { workflow, image_name: imageName, prompt }, { timeout: 20 * 60_000 }).then((r) => r.data),

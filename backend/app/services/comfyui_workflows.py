@@ -66,3 +66,52 @@ def photoreal_workflow(
         wf["7"]["inputs"]["positive"] = ["13", 0]
         wf["7"]["inputs"]["negative"] = ["13", 1]
     return wf
+
+
+H3_IMAGE_MODELS = ["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"]
+
+REAL_PHOTO_PROMPT = (
+    "Re-photograph @Image1 as a genuine real-world photograph taken on location with a full-frame DSLR camera, "
+    "35mm lens, f/4, ISO 400, natural daylight from the windows. Keep the same room, camera angle, layout, furniture, "
+    "colours and materials as @Image1. It must be indistinguishable from a real photo: real fabric weave, wood grain, "
+    "wall texture and small everyday imperfections, natural light falloff, soft realistic shadows and bounce light, "
+    "subtle lens vignetting, slight sensor grain, true-to-life white balance. "
+    "Absolutely no 3D render, CGI, video-game, plastic, clay or illustrated look."
+)
+
+REAL_PHOTO_LAYOUT_HINT = " Use @Image2 only as a guide for where each object sits; do not copy its flat 3D look."
+
+
+def real_photo_workflow(
+    *,
+    image_name: str,
+    prompt: str,
+    layout_image_name: str | None = None,
+    model: str = H3_IMAGE_MODELS[0],
+    size: str = "2K",
+    aspect_ratio: str = "auto",
+    seed: int | None = None,
+) -> dict:
+    """MiniMax H3 Image (ComfyUI partner node) edit: photoreal render -> real-camera photo.
+    Dynamic inputs use ComfyUI's dotted API names (size.aspect_ratio, images.image_1)."""
+    seed = random.randint(0, 2_147_483_647) if seed is None else seed
+    h3: dict = {
+        "model": model,
+        "prompt": prompt,
+        "size": size,
+        "enhance_prompt": True,
+        "seed": seed,
+        "images.image_1": ["1", 0],
+    }
+    if size == "custom":
+        raise ValueError("custom size is not supported here; use 2K or 4K")
+    h3["size.aspect_ratio"] = aspect_ratio
+    wf: dict = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "2": {"class_type": "MinimaxH3ImageNode", "inputs": h3},
+        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "three_img_video/realphoto"}},
+    }
+    if layout_image_name:
+        wf["4"] = {"class_type": "LoadImage", "inputs": {"image": layout_image_name}}
+        h3["images.image_2"] = ["4", 0]
+    return wf

@@ -62,6 +62,8 @@ class ComfyUIService:
                     "online": True,
                     "checkpoints": [{"name": n, "family": model_family(n)} for n in ckpts],
                     "controlnets": [{"name": n, "family": model_family(n)} for n in cns],
+                    "minimax_h3_image": await self.has_node("MinimaxH3ImageNode"),
+                    "comfy_api_key_set": bool(settings.comfy_api_key),
                 }
         except httpx.HTTPError as e:
             return {"online": False, "error": str(e), "checkpoints": [], "controlnets": []}
@@ -72,9 +74,12 @@ class ComfyUIService:
             r.raise_for_status()
             return r.json()["name"]
 
-    async def queue_prompt(self, workflow: dict[str, Any]) -> str:
+    async def queue_prompt(self, workflow: dict[str, Any], extra_data: dict | None = None) -> str:
+        body: dict = {"prompt": workflow, "client_id": str(uuid.uuid4())}
+        if extra_data:
+            body["extra_data"] = extra_data
         async with self._client() as c:
-            r = await c.post("/prompt", json={"prompt": workflow, "client_id": str(uuid.uuid4())})
+            r = await c.post("/prompt", json=body)
             if r.status_code != 200:
                 raise ComfyUIError(summarise_rejection(r.text))
             return r.json()["prompt_id"]
@@ -107,14 +112,25 @@ class ComfyUIService:
                         saved.append(out)
         return saved
 
-    async def run_workflow(self, workflow: dict[str, Any], dest_dir: Path, input_image: Path | None = None, prompt: str = "") -> list[Path]:
+    async def has_node(self, class_type: str) -> bool:
+        try:
+            async with self._client(15) as c:
+                r = await c.get(f"/object_info/{class_type}")
+                return r.status_code == 200 and class_type in r.json()
+        except httpx.HTTPError:
+            return False
+
+    async def run_workflow(
+        self, workflow: dict[str, Any], dest_dir: Path, input_image: Path | None = None, prompt: str = "",
+        extra_data: dict | None = None,
+    ) -> list[Path]:
         try:
             if input_image is not None:
                 name = await self.upload_image(input_image)
                 workflow = _substitute(workflow, "{{input_image}}", name)
             if prompt:
                 workflow = _substitute(workflow, "{{prompt}}", prompt)
-            pid = await self.queue_prompt(workflow)
+            pid = await self.queue_prompt(workflow, extra_data)
             hist = await self.wait_for(pid)
         except httpx.HTTPError as e:
             raise ComfyUIError(f"Cannot reach ComfyUI at {self.base_url}: {e}") from e

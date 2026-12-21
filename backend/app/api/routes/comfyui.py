@@ -7,7 +7,15 @@ from app.core.config import settings
 from app.core.files import media_url, stored_image
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
 from app.services.model_family import is_shape_mismatch, model_family
-from app.services.comfyui_workflows import DEFAULT_NEGATIVE, photoreal_prompt, photoreal_workflow
+from app.services.comfyui_workflows import (
+    DEFAULT_NEGATIVE,
+    H3_IMAGE_MODELS,
+    REAL_PHOTO_LAYOUT_HINT,
+    REAL_PHOTO_PROMPT,
+    photoreal_prompt,
+    photoreal_workflow,
+    real_photo_workflow,
+)
 
 router = APIRouter(prefix="/comfyui", tags=["comfyui"])
 
@@ -100,3 +108,52 @@ async def photoreal(req: PhotorealRequest):
         raise HTTPException(502, "ComfyUI finished without saving an image")
     return {"prompt": prompt, "seed": workflow["7"]["inputs"]["seed"], "used_controlnet": "12" in workflow,
             "notes": notes, "outputs": [{"name": p.name, "url": media_url(p)} for p in outputs]}
+
+
+class RealPhotoRequest(BaseModel):
+    image_name: str  # usually the photoreal result
+    layout_image_name: str | None = None  # optional: the three.js snapshot as a layout guide (@Image2)
+    prompt: str | None = None
+    style: str = ""
+    model: str = H3_IMAGE_MODELS[0]
+    size: str = Field("2K", pattern="^(2K|4K)$")
+    aspect_ratio: str = "auto"
+    seed: int | None = None
+
+
+@router.get("/real-photo/defaults")
+def real_photo_defaults():
+    return {"prompt": REAL_PHOTO_PROMPT, "models": H3_IMAGE_MODELS}
+
+
+@router.post("/real-photo")
+async def real_photo(req: RealPhotoRequest):
+    """Photoreal render -> real-camera photo with the MiniMax H3 Image partner node in ComfyUI."""
+    if not settings.comfy_api_key:
+        raise HTTPException(400, "COMFY_API_KEY is not set in backend\\.env. Create one at https://platform.comfy.org/login")
+    if req.model not in H3_IMAGE_MODELS:
+        raise HTTPException(400, f"model must be one of {H3_IMAGE_MODELS}")
+    source = stored_image(req.image_name)
+    layout = stored_image(req.layout_image_name) if req.layout_image_name else None
+    prompt = (req.prompt or REAL_PHOTO_PROMPT).strip()
+    if layout and "@Image2" not in prompt:
+        prompt += REAL_PHOTO_LAYOUT_HINT
+    if req.style.strip():
+        prompt += " " + req.style.strip()
+
+    svc = ComfyUIService()
+    if not await svc.has_node("MinimaxH3ImageNode"):
+        raise HTTPException(400, "Your ComfyUI doesn't have the MiniMax H3 Image node. Update ComfyUI (Desktop: Help > Check for updates) and try again.")
+    try:
+        src_name = await svc.upload_image(source)
+        layout_name = await svc.upload_image(layout) if layout else None
+        workflow = real_photo_workflow(image_name=src_name, prompt=prompt, layout_image_name=layout_name,
+                                       model=req.model, size=req.size, aspect_ratio=req.aspect_ratio, seed=req.seed)
+        outputs = await svc.run_workflow(workflow, settings.images_dir, extra_data={"api_key_comfy_org": settings.comfy_api_key})
+    except ComfyUIError as e:
+        raise HTTPException(502, str(e)) from e
+    except Exception as e:
+        raise HTTPException(502, f"ComfyUI at {svc.base_url}: {e}") from e
+    if not outputs:
+        raise HTTPException(502, "ComfyUI finished without saving an image")
+    return {"prompt": prompt, "model": req.model, "outputs": [{"name": p.name, "url": media_url(p)} for p in outputs]}

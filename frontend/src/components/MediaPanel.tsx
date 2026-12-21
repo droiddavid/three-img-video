@@ -2,6 +2,7 @@ import { useState, type RefObject } from 'react';
 import { api, errorText, type MediaFile, type Status } from '../services/api';
 import type { SceneHandle } from './SceneView';
 import PhotorealPanel from './PhotorealPanel';
+import RealPhotoPanel from './RealPhotoPanel';
 import type { SceneSpec } from '../types/scene';
 
 interface Props {
@@ -21,6 +22,7 @@ export default function MediaPanel({ status, sceneRef, defaultPrompt, spec }: Pr
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [lastSnapshot, setLastSnapshot] = useState<string | null>(null);
+  const [photoreal, setPhotoreal] = useState<{ result: MediaFile; snapshot: MediaFile } | null>(null);
   const [videoPrompt, setVideoPrompt] = useState('');
   const [workflow, setWorkflow] = useState('');
 
@@ -102,6 +104,16 @@ export default function MediaPanel({ status, sceneRef, defaultPrompt, spec }: Pr
         online={!!status?.comfyui.online}
         spec={spec}
         sceneRef={sceneRef}
+        busy={!!busy}
+        setBusy={setBusy}
+        onOutput={(o, source) => add({ ...o, kind: 'image', source })}
+        onResult={(result, snapshot) => setPhotoreal({ result, snapshot })}
+      />
+
+      <RealPhotoPanel
+        online={!!status?.comfyui.online}
+        source={photoreal?.result ?? null}
+        layout={photoreal?.snapshot ?? null}
         busy={!!busy}
         setBusy={setBusy}
         onOutput={(o, source) => add({ ...o, kind: 'image', source })}
