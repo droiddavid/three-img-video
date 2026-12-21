@@ -11,6 +11,9 @@ from app.services.ollama_service import OllamaError, OllamaService
 
 router = APIRouter(prefix="/scenes", tags=["scenes"])
 
+# Live progress of running generations, keyed by a client-chosen id (polled by the UI).
+PROGRESS: dict[str, dict] = {}
+
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
 
@@ -20,6 +23,7 @@ async def generate_scene(
     instructions: str = Form(""),
     model: str = Form(""),
     current_scene: str = Form(""),
+    job_id: str = Form(""),
     images: list[UploadFile] = File(default=[]),
 ):
     """Prompt + optional images + build instructions -> scene spec (JSON) for three.js."""
@@ -43,10 +47,20 @@ async def generate_scene(
             raise HTTPException(400, f"current_scene is not JSON: {e}") from e
 
     started = time.perf_counter()
+    job = job_id[:64] if job_id.replace("-", "").isalnum() else ""
+
+    def progress(stats: dict) -> None:
+        if job:
+            PROGRESS[job] = {**stats, "elapsed_s": round(time.perf_counter() - started, 1)}
+
+    if job:
+        PROGRESS[job] = {"phase": "loading", "tokens": 0, "thinking_tokens": 0, "elapsed_s": 0}
     try:
-        spec = await OllamaService().design_scene(prompt, instructions, images_b64, current, model or None)
+        spec = await OllamaService().design_scene(prompt, instructions, images_b64, current, model or None, on_progress=progress)
     except OllamaError as e:
         raise HTTPException(502, str(e)) from e
+    finally:
+        PROGRESS.pop(job, None)
     elapsed = round(time.perf_counter() - started, 1)
 
     scene_id = new_name("scene", "")
@@ -54,6 +68,11 @@ async def generate_scene(
               "image_count": len(images_b64), "elapsed_s": elapsed, "scene": spec.model_dump()}
     (settings.scenes_dir / f"{scene_id}.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     return record
+
+
+@router.get("/progress/{job_id}")
+def scene_progress(job_id: str):
+    return PROGRESS.get(job_id, {"phase": "unknown"})
 
 
 @router.get("/{scene_id}")

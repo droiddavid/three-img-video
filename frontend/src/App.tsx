@@ -16,6 +16,7 @@ export default function App() {
   const [buildKey, setBuildKey] = useState(0);
   const [images, setImages] = useState<File[]>([]);
   const [lastPrompt, setLastPrompt] = useState('');
+  const [progress, setProgress] = useState<string>('');
   const sceneRef = useRef<SceneHandle | null>(null);
 
   const imageUrls = useMemo(() => images.map((f) => URL.createObjectURL(f)), [images]);
@@ -41,13 +42,31 @@ export default function App() {
     setStage('conceiving');
     setError(null);
     setLastPrompt(input.prompt);
+    const jobId = crypto.randomUUID().replace(/-/g, '');
+    const started = Date.now();
+    const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+    setProgress(`${input.model} · 0:00`);
+    const poll = setInterval(() => {
+      api.sceneProgress(jobId).then((p) => {
+        const t = fmt((Date.now() - started) / 1000);
+        const what =
+          p.phase === 'writing' ? `writing the scene (${p.tokens} tokens)`
+          : p.phase === 'thinking' ? `thinking (${p.thinking_tokens} tokens)`
+          : p.phase === 'loading' ? 'loading the model / reading the prompt'
+          : 'working';
+        setProgress(`${input.model} · ${t} · ${what}`);
+      }).catch(() => undefined);
+    }, 2000);
     try {
-      const rec = await api.generateScene({ ...input, currentScene: input.refine ? spec : null });
+      const rec = await api.generateScene({ ...input, currentScene: input.refine ? spec : null, jobId });
       setRecord(rec);
       show(rec.scene);
     } catch (e) {
       setError(errorText(e));
       setStage('error');
+    } finally {
+      clearInterval(poll);
+      setProgress('');
     }
   };
 
@@ -58,7 +77,14 @@ export default function App() {
       </aside>
       <main className="viewport">
         <SceneView spec={spec} buildKey={buildKey} imageUrls={imageUrls} handleRef={sceneRef} onBuilt={() => setStage('presenting')} />
-        {stage === 'conceiving' && <div className="overlay">Conceiving the scene with Ollama…</div>}
+        {stage === 'conceiving' && (
+          <div className="overlay">
+            <div>
+              Conceiving the scene with Ollama…
+              {progress && <div className="hint" style={{ textAlign: 'center', marginTop: 6 }}>{progress}</div>}
+            </div>
+          </div>
+        )}
         {!status && <div className="banner">Backend offline. Start it on :8002 (see README).</div>}
       </main>
       <aside className="right">

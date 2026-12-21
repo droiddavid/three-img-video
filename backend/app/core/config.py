@@ -12,7 +12,10 @@ class Settings(BaseSettings):
     # Ollama (local LLM that designs the scene)
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "gemma4"
-    ollama_timeout_s: float = 600.0
+    # Replies are streamed, so this is the longest Ollama may go silent (e.g. while loading a big model),
+    # not a cap on total generation time. OLLAMA_MAX_MINUTES is the overall safety limit.
+    ollama_idle_timeout_s: float = 600.0
+    ollama_max_minutes: float = 60.0
     ollama_num_ctx: int = 16384
 
     # ComfyUI (image workflows)

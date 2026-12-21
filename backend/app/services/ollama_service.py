@@ -1,5 +1,8 @@
+import asyncio
 import json
 import logging
+import time
+from collections.abc import Callable
 
 import httpx
 from pydantic import ValidationError
@@ -23,8 +26,23 @@ class OllamaService:
         self.model = model or settings.ollama_model
         self._transport = transport  # injectable for tests
 
-    def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=self.base_url, timeout=settings.ollama_timeout_s, transport=self._transport)
+    def _client(self, read_timeout: float | None = None) -> httpx.AsyncClient:
+        timeout = httpx.Timeout(read_timeout or 30.0, connect=10.0)
+        return httpx.AsyncClient(base_url=self.base_url, timeout=timeout, transport=self._transport)
+
+    def _explain(self, e: Exception) -> OllamaError:
+        """Turn httpx errors into messages that say what actually happened."""
+        if isinstance(e, httpx.ConnectError):
+            return OllamaError(f"Cannot reach Ollama at {self.base_url}. Is it running? ({e})")
+        if isinstance(e, httpx.ReadTimeout):
+            return OllamaError(
+                f"Ollama at {self.base_url} went silent for {settings.ollama_idle_timeout_s:.0f} s without sending any output. "
+                "The model may be too big for your GPU and running mostly on the CPU, or still loading. "
+                "Try a smaller model, or raise OLLAMA_IDLE_TIMEOUT_S in backend\\.env."
+            )
+        if isinstance(e, httpx.TimeoutException):
+            return OllamaError(f"Timed out talking to Ollama at {self.base_url} ({type(e).__name__}).")
+        return OllamaError(f"Error talking to Ollama at {self.base_url}: {type(e).__name__}: {e}")
 
     async def list_models(self) -> list[str]:
         try:
@@ -32,26 +50,63 @@ class OllamaService:
                 r = await c.get("/api/tags")
                 r.raise_for_status()
         except httpx.HTTPError as e:
-            raise OllamaError(f"Cannot reach Ollama at {self.base_url}: {e}") from e
+            raise self._explain(e) from e
         return sorted(m["name"] for m in r.json().get("models", []))
 
-    async def chat(self, messages: list[dict], model: str | None = None, fmt: dict | str | None = None) -> str:
+    async def chat(
+        self,
+        messages: list[dict],
+        model: str | None = None,
+        fmt: dict | str | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+    ) -> str:
+        """Streams the reply, so a slow model can take as long as it needs as long as it keeps producing tokens."""
         body: dict = {
             "model": model or self.model,
             "messages": messages,
-            "stream": False,
+            "stream": True,
             "options": {"temperature": 0.3, "num_ctx": settings.ollama_num_ctx},
         }
         if fmt is not None:
             body["format"] = fmt
+        parts: list[str] = []
+        stats = {"phase": "loading", "tokens": 0, "thinking_tokens": 0, "started": time.time()}
+
+        async def run() -> None:
+            async with self._client(settings.ollama_idle_timeout_s) as c:
+                async with c.stream("POST", "/api/chat", json=body) as r:
+                    if r.status_code != 200:
+                        text = (await r.aread()).decode(errors="replace")
+                        raise OllamaError(f"Ollama returned {r.status_code}: {text[:500]}")
+                    async for line in r.aiter_lines():
+                        if not line.strip():
+                            continue
+                        chunk = json.loads(line)
+                        if chunk.get("error"):
+                            raise OllamaError(f"Ollama error: {chunk['error']}")
+                        msg = chunk.get("message") or {}
+                        if msg.get("thinking"):
+                            stats["thinking_tokens"] += 1
+                            stats["phase"] = "thinking"
+                        if msg.get("content"):
+                            parts.append(msg["content"])
+                            stats["tokens"] += 1
+                            stats["phase"] = "writing"
+                        if on_progress:
+                            on_progress(stats)
+                        if chunk.get("done"):
+                            break
+
         try:
-            async with self._client() as c:
-                r = await c.post("/api/chat", json=body)
+            await asyncio.wait_for(run(), timeout=settings.ollama_max_minutes * 60)
+        except asyncio.TimeoutError as e:
+            raise OllamaError(
+                f"Ollama was still generating after {settings.ollama_max_minutes:.0f} minutes, so I stopped. "
+                "Try a smaller model or raise OLLAMA_MAX_MINUTES in backend\\.env."
+            ) from e
         except httpx.HTTPError as e:
-            raise OllamaError(f"Cannot reach Ollama at {self.base_url}: {e}") from e
-        if r.status_code != 200:
-            raise OllamaError(f"Ollama returned {r.status_code}: {r.text[:500]}")
-        return r.json().get("message", {}).get("content", "")
+            raise self._explain(e) from e
+        return "".join(parts)
 
     async def generate(self, prompt: str, model: str | None = None) -> dict:
         text = await self.chat([{"role": "user", "content": prompt}], model=model)
@@ -64,6 +119,7 @@ class OllamaService:
         images_b64: list[str] | None = None,
         current_scene: dict | None = None,
         model: str | None = None,
+        on_progress: Callable[[dict], None] | None = None,
     ) -> SceneSpec:
         """Ask the model for a scene. Retries once, feeding back the parse error."""
         images_b64 = images_b64 or []
@@ -74,7 +130,7 @@ class OllamaService:
 
         last_err = ""
         for attempt in range(2):
-            raw = await self.chat(messages, model=model, fmt=ollama_json_schema())
+            raw = await self.chat(messages, model=model, fmt=ollama_json_schema(), on_progress=on_progress)
             try:
                 spec = SceneSpec.model_validate(_extract_json(raw))
                 if not spec.objects:

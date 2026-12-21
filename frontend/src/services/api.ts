@@ -81,15 +81,19 @@ export const api = {
   health: () => http.get<{ status: string }>('/health').then((r) => r.data),
   status: () => http.get<Status>('/status').then((r) => r.data),
 
-  generateScene: (args: { prompt: string; instructions: string; model: string; images: File[]; currentScene?: SceneSpec | null }) => {
+  generateScene: (args: { prompt: string; instructions: string; model: string; images: File[]; currentScene?: SceneSpec | null; jobId?: string }) => {
     const form = new FormData();
     form.append('prompt', args.prompt);
     form.append('instructions', args.instructions);
     form.append('model', args.model);
     if (args.currentScene) form.append('current_scene', JSON.stringify(args.currentScene));
+    if (args.jobId) form.append('job_id', args.jobId);
     args.images.forEach((f) => form.append('images', f, f.name));
-    return http.post<SceneRecord>('/scenes/generate', form, { timeout: 15 * 60_000 }).then((r) => r.data);
+    return http.post<SceneRecord>('/scenes/generate', form, { timeout: 65 * 60_000 }).then((r) => r.data);
   },
+
+  sceneProgress: (jobId: string) =>
+    http.get<{ phase: string; tokens?: number; thinking_tokens?: number; elapsed_s?: number }>(`/scenes/progress/${jobId}`).then((r) => r.data),
 
   validate: (scene: SceneSpec) => http.post<SceneSpec>('/scenes/validate', scene).then((r) => r.data),
 
