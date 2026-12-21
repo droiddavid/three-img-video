@@ -22,6 +22,8 @@ export interface SceneObject {
   group?: string | null;
   /** Id of a terrain: y is then height above its surface. */
   on?: string | null;
+  /** "wall" or "ceiling" to hang it there; otherwise it rests on whatever is beneath it. */
+  attach?: string | null;
   count?: number | null;
   style?: string | null;
   seed?: number | null;

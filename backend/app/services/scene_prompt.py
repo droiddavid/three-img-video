@@ -71,9 +71,10 @@ WALKABLE BUILDINGS (stone colour in color, roof colour in secondary_color)
   wall with battlements, size [length, height, thickness ~2.5]), gatehouse (arched gate between two towers).
   Use these to compose fortifications the castle kind does not cover.
 - house: cottage or hut with a pitched roof, door and windows.
-INDOOR
-- floor, wall, ceiling, window, door, sofa, chair, table, bed, shelf, cabinet, lamp, plant, rug, picture, tv as in a room.
-  wall size [length, height, thickness ~0.15]; a wall along z has rotation y = 90. Windows/doors sit in walls.
+INDOOR / ENCLOSED SPACES
+- floor, wall, ceiling, window, door, sofa, chair, table, bed, shelf, cabinet, lamp, plant, rug, picture, tv.
+- Layout convention: floor centred at [0, 0, 0]; back wall at z = -depth/2 (rotation 0), side walls at x = +-width/2
+  (size [depth, height, 0.15] with rotation y = 90). Leave the +z side open and put the camera there, looking in.
 GENERAL
 - box, sphere, cylinder, cone, torus, plane: generic primitives for anything else.
 - color is a hex string like "#8a5a44". secondary_color is optional.
@@ -85,7 +86,12 @@ RULES
 - Fill "plan" first: 3-8 short steps describing the layout (sizes, where each thing goes, camera).
 - Give every object a unique, meaningful id (snake_case) and a short label.
 - Use at most {settings.ollama_max_objects} objects. Detail comes from the procedural kinds, not from many primitives.
-- Use realistic real-world sizes. A castle is tens of meters across; a hill under a castle must be wider than the castle.
+- SIZES: give every object its real-world size in meters, as it would be measured in reality. You know these; think about
+  each object (and its parts) before writing it. Keep relative scale consistent: what stands on or in something must fit it.
+- GRAVITY: the renderer applies gravity. Every object rests on the highest surface beneath it (ground, floor, or the top
+  of another object) at or below its y. So y = 0 for things on the ground or floor, y = the top height of the surface for
+  things placed on something else. Things that hang (on a wall or from a ceiling) must set "attach": "wall" or "ceiling"
+  and y = the height of their bottom edge; anything else will fall to the surface below it.
 - Objects must not intersect each other. Leave room to walk between buildings and around furniture.
 - Lights: outdoors use one hemisphere (~0.6, sky colour) and one directional sun (~1.4) high up; indoors one ambient (~0.4)
   and one directional (~1.2), plus point lights for lamps if wanted.
@@ -95,8 +101,7 @@ RULES
 EXAMPLE (outdoor) for "a stone watchtower on a hill above a pine forest, with a cottage":
 {json.dumps(_EXAMPLE)}
 
-For an indoor room, use floor + walls (leave out the wall facing the camera if the room is open) and furniture,
-with realistic sizes (sofa ~[2.0, 0.85, 0.9], chair ~[0.5, 0.9, 0.5], table ~[1.4, 0.75, 0.8], bed ~[1.6, 0.6, 2.1]).
+The example shows the format only. Build whatever the user imagines, indoors or out, from these kinds.
 """
 
 DESCRIBE_PROMPT = """Look very carefully at the attached image(s). Another AI that cannot see them will rebuild the scene in 3D

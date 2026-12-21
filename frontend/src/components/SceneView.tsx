@@ -3,6 +3,7 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import { buildObject, makeWorld } from '../three/builders';
+import { isIndoor } from '../three/world';
 import type { SceneSpec } from '../types/scene';
 
 export interface SceneHandle {
@@ -37,6 +38,12 @@ export default function SceneView({ spec, buildKey, imageUrls, handleRef, onBuil
 function sunPos(p: [number, number, number], r: number): [number, number, number] {
   const v = new THREE.Vector3(...p);
   if (v.lengthSq() < 1e-6) v.set(4, 8, 6);
+  v.normalize();
+  if (v.y < 0.6) {
+    // a sun skimming the horizon leaves rooms black; lift it to at least ~37 degrees
+    const flat = Math.hypot(v.x, v.z) || 1;
+    v.set((v.x / flat) * 0.8, 0.6, (v.z / flat) * 0.8);
+  }
   v.normalize().multiplyScalar(Math.max(r * 2, 15));
   return [v.x, v.y, v.z];
 }
@@ -82,6 +89,86 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [spec, textures, buildKey, world]);
 
+  // Indoors: walls that stand between the camera and the room are hidden (a "cutaway"), together with the
+  // windows, doors and pictures on them, so you can always see inside while orbiting.
+  const indoor = useMemo(() => isIndoor(spec.objects), [spec]);
+  const cutaway = useMemo(() => {
+    if (!indoor) return [];
+    const floors = spec.objects.filter((o) => o.kind === 'floor' || o.kind === 'wall');
+    const cx = floors.reduce((a, o) => a + o.position[0], 0) / Math.max(1, floors.length);
+    const cz = floors.reduce((a, o) => a + o.position[2], 0) / Math.max(1, floors.length);
+    const byId = new Map(built.map((g) => [g.name, g]));
+    const walls = spec.objects.filter((o) => o.kind === 'wall').map((w) => {
+      const a = (w.rotation[1] ?? 0) * (Math.PI / 180);
+      // the wall's thin axis is its normal
+      let nx = w.size[0] < w.size[2] ? Math.cos(a) : Math.sin(a);
+      let nz = w.size[0] < w.size[2] ? -Math.sin(a) : Math.cos(a);
+      if (nx * (w.position[0] - cx) + nz * (w.position[2] - cz) < 0) {
+        nx = -nx;
+        nz = -nz;
+      }
+      const span = Math.max(w.size[0], w.size[2]) / 2;
+      const groups = [byId.get(w.id)].filter(Boolean) as THREE.Object3D[];
+      for (const m of spec.objects) {
+        if (!['window', 'door', 'picture', 'tv'].includes(m.kind)) continue;
+        const dx = m.position[0] - w.position[0], dz = m.position[2] - w.position[2];
+        const off = Math.abs(dx * nx + dz * nz);
+        const along = Math.abs(dx * -nz + dz * nx);
+        const g = byId.get(m.id);
+        if (g && off < 0.6 && along <= span + 0.2) groups.push(g);
+      }
+      return { x: w.position[0], z: w.position[2], nx, nz, groups };
+    });
+    return walls;
+  }, [indoor, spec, built]);
+
+  // Indoors, if the model put the camera behind a wall, look in from the open side(s) instead.
+  const roomView = useMemo(() => {
+    if (!cutaway.length) return null;
+    const cam = spec.camera.position;
+    const blocked = cutaway.some((w) => (cam[0] - w.x) * w.nx + (cam[2] - w.z) * w.nz > 0.3);
+    if (!blocked) return null;
+    const pts = spec.objects.filter((o) => o.kind === 'floor' || o.kind === 'wall');
+    const box = new THREE.Box3();
+    pts.forEach((o) => {
+      box.expandByPoint(new THREE.Vector3(o.position[0] - o.size[0] / 2, 0, o.position[2] - o.size[2] / 2));
+      box.expandByPoint(new THREE.Vector3(o.position[0] + o.size[0] / 2, 0, o.position[2] + o.size[2] / 2));
+    });
+    const c = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    let dx = 0, dz = 0;
+    cutaway.forEach((w) => {
+      dx -= w.nx;
+      dz -= w.nz;
+    });
+    if (Math.hypot(dx, dz) < 0.3) {
+      dx = 0.6;
+      dz = 1;
+    }
+    const n = Math.hypot(dx, dz);
+    const dist = Math.max(size.x, size.z) * 0.75 + 2.5;
+    const wallH = Math.max(2.4, ...spec.objects.filter((o) => o.kind === 'wall').map((w) => w.size[1]));
+    return {
+      position: [c.x + (dx / n) * dist, wallH + 1.2, c.z + (dz / n) * dist] as [number, number, number],
+      target: [c.x, 0.9, c.z] as [number, number, number],
+    };
+  }, [cutaway, spec]);
+
+  const applyCutaway = useRef(() => {});
+  applyCutaway.current = () => {
+    if (cutaway.length) {
+      const cam = camera.position;
+      for (const w of cutaway) {
+        const outside = (cam.x - w.x) * w.nx + (cam.z - w.z) * w.nz > 0.3;
+        for (const g of w.groups) g.userData.cutaway = outside;
+      }
+    }
+    built.forEach((g) => {
+      if (g.userData.revealed) g.visible = !g.userData.cutaway;
+    });
+  };
+
+
   useEffect(() => {
     const group = root.current;
     if (!group) return;
@@ -102,9 +189,10 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
     });
     scene.background = new THREE.Color(spec.background || '#1b1d22');
     scene.fog = spec.fog && spec.fog > 0 ? new THREE.FogExp2(spec.background || '#9fc3e0', spec.fog) : null;
-    camera.position.set(...spec.camera.position);
-    controls.current?.target.set(...spec.camera.target);
-    camera.lookAt(...spec.camera.target);
+    const view = roomView ?? { position: spec.camera.position, target: spec.camera.target };
+    camera.position.set(...view.position);
+    controls.current?.target.set(...view.target);
+    camera.lookAt(...view.target);
     controls.current?.update();
     const n = Math.max(1, built.length);
     anim.current = { start: performance.now() / 1000, step: Math.min(0.3, 5 / n), dur: 0.45, done: false, presenting: false };
@@ -118,9 +206,10 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
         }
       }));
     };
-  }, [built, spec, scene, camera]);
+  }, [built, spec, scene, camera, roomView]);
 
   useFrame(() => {
+    if (!capturing.current) applyCutaway.current();
     const a = anim.current;
     if (a.done || capturing.current) return;
     const t = performance.now() / 1000 - a.start;
@@ -133,7 +222,8 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
       }
       const k = Math.min(1, local);
       if (k < 1) finished = false;
-      g.visible = true;
+      g.visible = !g.userData.cutaway;
+      g.userData.revealed = true;
       if (g.userData.kind === 'terrain') return;
       g.scale.setScalar(Math.max(0.001, easeOutBack(k)));
       g.position.y = g.userData.finalY + (1 - Math.min(1, k * 1.4)) * 0.8;
@@ -228,6 +318,7 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
         camera.position.copy(cam);
         camera.lookAt(target);
         c?.update();
+        applyCutaway.current();
         gl.render(scene, camera);
       },
       depthPass: async () => {
@@ -306,12 +397,26 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
   }, [gl, scene, camera, handleRef, spec, world, built]);
 
   const shadowR = Math.max(12, world.extent * 1.1);
+  // Indoor rooms: a soft sky/bounce fill and a ceiling light so walls don't block all the light.
+  const room = useMemo(() => {
+    if (!indoor) return null;
+    const box = new THREE.Box3();
+    spec.objects.filter((o) => o.kind === 'floor' || o.kind === 'wall').forEach((o) => {
+      box.expandByPoint(new THREE.Vector3(o.position[0] - o.size[0] / 2, 0, o.position[2] - o.size[2] / 2));
+      box.expandByPoint(new THREE.Vector3(o.position[0] + o.size[0] / 2, 0, o.position[2] + o.size[2] / 2));
+    });
+    const top = Math.max(2.4, ...spec.objects.filter((o) => o.kind === 'wall').map((w) => w.size[1]));
+    const c = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    return { c, top, area: Math.max(4, size.x * size.z) };
+  }, [indoor, spec]);
+  const hasFill = spec.lights.some((l) => l.type === 'hemisphere');
   return (
     <>
       {spec.lights.map((l, i) => {
         switch (l.type) {
           case 'ambient':
-            return <ambientLight key={i} color={l.color} intensity={l.intensity} />;
+            return <ambientLight key={i} color={l.color} intensity={Math.max(l.intensity, indoor ? 0.5 : 0.3)} />;
           case 'hemisphere':
             return <hemisphereLight key={i} color={l.color} groundColor="#444444" intensity={l.intensity} />;
           case 'point':
@@ -335,6 +440,19 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
             );
         }
       })}
+      {room && !hasFill && <hemisphereLight color="#ffffff" groundColor="#b9a58c" intensity={0.9} />}
+      {room && (
+        <pointLight
+          position={[room.c.x, room.top - 0.25, room.c.z]}
+          color="#fff3e0"
+          intensity={Math.min(60, 6 + room.area * 0.6)}
+          distance={0}
+          decay={2}
+          castShadow
+          shadow-mapSize={[1024, 1024]}
+          shadow-bias={-0.002}
+        />
+      )}
       <group ref={root} />
       {!world.hasTerrain && <gridHelper args={[40, 40, '#3a3d45', '#2a2c33']} position={[0, -0.002, 0]} />}
       <OrbitControls

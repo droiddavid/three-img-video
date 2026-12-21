@@ -46,6 +46,7 @@ class SceneObject(BaseModel):
     image_index: int | None = None  # index of an uploaded image to use as a texture (picture, tv, rug, wall)
     group: str | None = None  # logical group, e.g. "castle" or "jungle" (scene hierarchy; actors can target groups later)
     on: str | None = None  # id of a terrain object: position y is then height above that terrain's surface
+    attach: str | None = None  # "wall" or "ceiling" to hang it there; otherwise gravity: it rests on what is beneath it
     count: int | None = None  # forest: number of trees; castle: number of towers
     style: str | None = None  # variant, e.g. tree "palm" / terrain "mountain" / tower "conical"
     seed: int | None = None  # varies procedural detail
@@ -58,7 +59,7 @@ class SceneObject(BaseModel):
         except (TypeError, ValueError):
             return None
 
-    @field_validator("style", "group", "on", mode="before")
+    @field_validator("style", "group", "on", "attach", mode="before")
     @classmethod
     def _str(cls, v):
         if v is None:
@@ -167,6 +168,7 @@ def ollama_json_schema() -> dict:
                         "image_index": {"type": "integer"},
                         "group": {"type": "string"},
                         "on": {"type": "string"},
+                        "attach": {"type": "string", "enum": ["none", "wall", "ceiling"]},
                         "count": {"type": "integer"},
                         "style": {"type": "string"},
                     },
