@@ -188,3 +188,16 @@ def test_h3_still_route_picks_local_models(monkeypatch):
     assert wf["5"]["inputs"]["vae_name"] == "minimax_h3_video_vae_int8_convrot.safetensors"
     assert wf["3"]["inputs"]["lora_name"].startswith("minimax_h3_ref2v_turbo")
     assert "Sofa, Window" in wf["7"]["inputs"]["prompt"]
+
+
+def test_txt2img_workflow_makes_one_image_per_seed():
+    from app.services.comfyui_workflows import txt2img_size, txt2img_workflow
+
+    wf = txt2img_workflow(checkpoint="juggernautXL.safetensors", prompt="a lighthouse at dusk", count=4, seed=1)
+    samplers = [n for n in wf.values() if n["class_type"] == "KSampler"]
+    saves = [n for n in wf.values() if n["class_type"] == "SaveImage"]
+    assert len(samplers) == 4 and len(saves) == 4
+    assert len({s["inputs"]["seed"] for s in samplers}) == 4
+    assert wf["2"]["inputs"]["text"] == "a lighthouse at dusk"
+    assert txt2img_size("sd15", "portrait") == (512, 768)
+    assert txt2img_size("sdxl", "landscape") == (1216, 832)

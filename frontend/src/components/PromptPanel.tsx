@@ -2,6 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import type { Status } from '../services/api';
 import type { Stage } from '../types/scene';
 
+export interface ImageGenInput {
+  prompt: string;
+  instructions: string;
+  model: string;
+  count: number;
+}
+
 export interface PromptInput {
   prompt: string;
   instructions: string;
@@ -17,11 +24,17 @@ interface Props {
   images: File[];
   onImagesChange: (files: File[]) => void;
   onSubmit: (input: PromptInput) => void;
+  onGenerateImages: (input: ImageGenInput) => void;
+  generatingImages: boolean;
+  comfyOnline: boolean;
 }
 
 const EXAMPLE_PROMPT = 'Build a room with three walls leaving one open. Place a sofa in the room and 1 window.';
 
-export default function PromptPanel({ status, stage, hasScene, images, onImagesChange, onSubmit }: Props) {
+export default function PromptPanel({
+  status, stage, hasScene, images, onImagesChange, onSubmit, onGenerateImages, generatingImages, comfyOnline,
+}: Props) {
+  const [count, setCount] = useState(4);
   const [prompt, setPrompt] = useState(EXAMPLE_PROMPT);
   const [instructions, setInstructions] = useState('');
   const [model, setModel] = useState('');
@@ -73,6 +86,21 @@ export default function PromptPanel({ status, stage, hasScene, images, onImagesC
         onChange={(e) => setInstructions(e.target.value)}
         placeholder="e.g. Room is 6 x 4 m. Modern style, warm colours. Window on the left wall. Camera low, looking in."
       />
+
+      <div className="gen-row">
+        <button
+          type="button"
+          disabled={generatingImages || !prompt.trim() || !comfyOnline}
+          title={comfyOnline ? 'Generate images from the prompt and instructions with ComfyUI' : 'ComfyUI is not running'}
+          onClick={() => onGenerateImages({ prompt, instructions, model, count })}
+        >
+          {generatingImages ? 'Generating images…' : 'Generate images'}
+        </button>
+        <select value={count} onChange={(e) => setCount(Number(e.target.value))} title="How many images">
+          {[4, 6, 8].map((n) => <option key={n} value={n}>{n}</option>)}
+        </select>
+      </div>
+      {!comfyOnline && <p className="hint">Start ComfyUI to generate images.</p>}
 
       <label>Reference images (optional)</label>
       <div

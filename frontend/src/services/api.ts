@@ -45,6 +45,27 @@ export interface H3StillRequest {
 }
 
 /** family is guessed from the file name: sdxl, sd15, flux, sd3 or unknown. */
+export interface GenerateImagesRequest {
+  prompt: string;
+  instructions?: string;
+  count?: number;
+  checkpoint?: string | null;
+  aspect?: 'landscape' | 'square' | 'portrait';
+  ai_prompt?: boolean;
+  model?: string | null;
+}
+
+export interface GenerateImagesResult {
+  prompt: string;
+  checkpoint: string;
+  checkpoints: string[];
+  width: number;
+  height: number;
+  seed: number;
+  notes: string[];
+  outputs: MediaFile[];
+}
+
 export interface ModelInfo {
   name: string;
   family: string;
@@ -114,6 +135,9 @@ export const api = {
     http.post<{ task_id: string }>('/minimax/video', { prompt, image_name: imageName, duration, resolution }).then((r) => r.data),
 
   minimaxStatus: (taskId: string) => http.get<{ status: string; url?: string }>(`/minimax/video/${taskId}`).then((r) => r.data),
+
+  generateImages: (req: GenerateImagesRequest) =>
+    http.post<GenerateImagesResult>('/comfyui/generate-images', req, { timeout: 40 * 60_000 }).then((r) => r.data),
 
   comfyuiOptions: () =>
     http.get<ComfyOptions>('/comfyui/options').then((r) => r.data),
