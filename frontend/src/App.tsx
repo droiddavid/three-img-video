@@ -72,7 +72,7 @@ export default function App() {
             api.validate(s).then(show).catch((e) => setError(errorText(e)))
           }
         />
-        <MediaPanel status={status} sceneRef={sceneRef} defaultPrompt={lastPrompt || spec.title} />
+        <MediaPanel status={status} sceneRef={sceneRef} defaultPrompt={lastPrompt || spec.title} spec={spec} />
       </aside>
     </div>
   );

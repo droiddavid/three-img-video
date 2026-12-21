@@ -1,11 +1,14 @@
 import { useState, type RefObject } from 'react';
 import { api, errorText, type MediaFile, type Status } from '../services/api';
 import type { SceneHandle } from './SceneView';
+import PhotorealPanel from './PhotorealPanel';
+import type { SceneSpec } from '../types/scene';
 
 interface Props {
   status: Status | null;
   sceneRef: RefObject<SceneHandle | null>;
   defaultPrompt: string;
+  spec: SceneSpec;
 }
 
 interface Output extends MediaFile {
@@ -13,7 +16,7 @@ interface Output extends MediaFile {
   source: string;
 }
 
-export default function MediaPanel({ status, sceneRef, defaultPrompt }: Props) {
+export default function MediaPanel({ status, sceneRef, defaultPrompt, spec }: Props) {
   const [outputs, setOutputs] = useState<Output[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -95,6 +98,15 @@ export default function MediaPanel({ status, sceneRef, defaultPrompt }: Props) {
         <li>{dot(status?.minimax.configured)} MiniMax {status?.minimax.model ? `(${status.minimax.model})` : ''}</li>
       </ul>
 
+      <PhotorealPanel
+        online={!!status?.comfyui.online}
+        spec={spec}
+        sceneRef={sceneRef}
+        busy={!!busy}
+        setBusy={setBusy}
+        onOutput={(o, source) => add({ ...o, kind: 'image', source })}
+      />
+
       <div className="row">
         <button type="button" disabled={!!busy} onClick={() => run('snapshot', async () => void (await snapshot()))}>Snapshot (PNG)</button>
         <button type="button" disabled={!!busy || !status?.ffmpeg.available} onClick={turntable}>Turntable video</button>
@@ -105,7 +117,7 @@ export default function MediaPanel({ status, sceneRef, defaultPrompt }: Props) {
       <button type="button" disabled={!!busy || !status?.minimax.configured} onClick={minimax}>Animate snapshot with MiniMax</button>
 
       <details>
-        <summary>ComfyUI workflow</summary>
+        <summary>Custom ComfyUI workflow</summary>
         <p className="hint">Paste an API-format workflow. Put <code>{'{{input_image}}'}</code> as the LoadImage image and <code>{'{{prompt}}'}</code> as the prompt text.</p>
         <textarea className="json" rows={6} value={workflow} onChange={(e) => setWorkflow(e.target.value)} spellCheck={false} />
         <button type="button" disabled={!!busy || !status?.comfyui.online} onClick={comfy}>Run on snapshot</button>

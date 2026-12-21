@@ -15,6 +15,29 @@ export interface MediaFile {
   url: string;
 }
 
+/** family is guessed from the file name: sdxl, sd15, flux, sd3 or unknown. */
+export interface ModelInfo {
+  name: string;
+  family: string;
+}
+
+export interface PhotorealRequest {
+  image_name: string;
+  depth_name?: string | null;
+  checkpoint: string;
+  controlnet?: string | null;
+  style: string;
+  title: string;
+  labels: string[];
+  prompt?: string | null;
+  negative?: string;
+  denoise: number;
+  control_strength: number;
+  steps: number;
+  cfg: number;
+  seed?: number | null;
+}
+
 /** Pull FastAPI's {"detail": "..."} out of an error. */
 export function errorText(e: unknown): string {
   const ax = e as AxiosError<{ detail?: unknown }>;
@@ -58,6 +81,12 @@ export const api = {
     http.post<{ task_id: string }>('/minimax/video', { prompt, image_name: imageName, duration, resolution }).then((r) => r.data),
 
   minimaxStatus: (taskId: string) => http.get<{ status: string; url?: string }>(`/minimax/video/${taskId}`).then((r) => r.data),
+
+  comfyuiOptions: () =>
+    http.get<{ online: boolean; checkpoints: ModelInfo[]; controlnets: ModelInfo[]; error?: string }>('/comfyui/options').then((r) => r.data),
+
+  photoreal: (req: PhotorealRequest) =>
+    http.post<{ prompt: string; seed: number; used_controlnet: boolean; notes: string[]; outputs: MediaFile[] }>('/comfyui/photoreal', req, { timeout: 20 * 60_000 }).then((r) => r.data),
 
   comfyuiRun: (workflow: unknown, imageName: string | null, prompt: string) =>
     http.post<{ outputs: MediaFile[] }>('/comfyui/run', { workflow, image_name: imageName, prompt }, { timeout: 20 * 60_000 }).then((r) => r.data),

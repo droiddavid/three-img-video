@@ -54,3 +54,13 @@ details summary { cursor: pointer; color: var(--muted); margin-top: 8px; }
 code { background: #0f1115; padding: 0 3px; border-radius: 3px; }
 label.check input { width: auto; flex: none; }
 button.primary:hover:not(:disabled) { background: #f09a4b; }
+.photoreal { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+.photoreal[open] { display: flex; }
+.photoreal summary { color: var(--text); font-weight: 600; margin: 0; }
+.photoreal input[type=range] { padding: 0; }
+.before-after { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+.before-after figure { margin: 0; }
+.before-after img { width: 100%; border-radius: 4px; display: block; }
+.before-after figcaption { font-size: 11px; color: var(--muted); }
+.before-after .hint { grid-column: 1 / -1; }
+.warn { color: #ffcc80; font-size: 12px; margin: 4px 0; }

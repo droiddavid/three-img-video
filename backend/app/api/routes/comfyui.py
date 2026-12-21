@@ -1,11 +1,13 @@
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.core.files import media_url, stored_image
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
+from app.services.model_family import is_shape_mismatch, model_family
+from app.services.comfyui_workflows import DEFAULT_NEGATIVE, photoreal_prompt, photoreal_workflow
 
 router = APIRouter(prefix="/comfyui", tags=["comfyui"])
 
@@ -16,9 +18,32 @@ class RunRequest(BaseModel):
     prompt: str = ""
 
 
+class PhotorealRequest(BaseModel):
+    image_name: str  # snapshot saved by /api/media/snapshot
+    depth_name: str | None = None  # depth pass saved the same way (used with a ControlNet)
+    checkpoint: str
+    controlnet: str | None = None
+    style: str = ""
+    title: str = ""
+    labels: list[str] = Field(default_factory=list)
+    prompt: str | None = None  # full prompt override; built from style/title/labels when empty
+    negative: str = DEFAULT_NEGATIVE
+    denoise: float = Field(0.6, ge=0.05, le=1.0)
+    control_strength: float = Field(0.7, ge=0.0, le=2.0)
+    steps: int = Field(30, ge=1, le=150)
+    cfg: float = Field(6.0, ge=1.0, le=30.0)
+    seed: int | None = None
+    megapixels: float = Field(1.0, ge=0.25, le=4.0)
+
+
 @router.get("/status")
 async def status():
     return await ComfyUIService().status()
+
+
+@router.get("/options")
+async def options():
+    return await ComfyUIService().options()
 
 
 @router.post("/run")
@@ -29,3 +54,49 @@ async def run(req: RunRequest):
     except ComfyUIError as e:
         raise HTTPException(502, str(e)) from e
     return {"outputs": [{"name": p.name, "url": media_url(p)} for p in outputs]}
+
+
+@router.post("/photoreal")
+async def photoreal(req: PhotorealRequest):
+    """Snapshot (+ optional depth pass) -> photoreal image using the built-in workflow."""
+    snapshot = stored_image(req.image_name)
+    depth = stored_image(req.depth_name) if (req.controlnet and req.depth_name) else None
+    prompt = req.prompt or photoreal_prompt(req.style, req.title, req.labels)
+    notes: list[str] = []
+    controlnet = req.controlnet or None
+    if controlnet:
+        ck, cn = model_family(req.checkpoint), model_family(controlnet)
+        if "unknown" not in (ck, cn) and ck != cn:
+            notes.append(f"Skipped ControlNet {controlnet}: it is {cn.upper()} but the checkpoint is {ck.upper()}.")
+            controlnet = None
+
+    svc = ComfyUIService()
+
+    async def attempt(cn: str | None):
+        image_on_server = await svc.upload_image(snapshot)
+        depth_on_server = await svc.upload_image(depth) if (cn and depth) else None
+        wf = photoreal_workflow(
+            checkpoint=req.checkpoint, image_name=image_on_server, prompt=prompt, negative=req.negative,
+            denoise=req.denoise, steps=req.steps, cfg=req.cfg, seed=req.seed, megapixels=req.megapixels,
+            controlnet=cn, control_image_name=depth_on_server or image_on_server, control_strength=req.control_strength,
+        )
+        return wf, await svc.run_workflow(wf, settings.images_dir)
+
+    try:
+        try:
+            workflow, outputs = await attempt(controlnet)
+        except ComfyUIError as e:
+            if not (controlnet and is_shape_mismatch(str(e))):
+                raise
+            # The ControlNet doesn't match the checkpoint's architecture: retry without it.
+            notes.append(f"ControlNet {controlnet} doesn't match checkpoint {req.checkpoint}, so it ran without ControlNet. "
+                         "Pick a ControlNet made for the same model family (e.g. SDXL with SDXL).")
+            workflow, outputs = await attempt(None)
+    except ComfyUIError as e:
+        raise HTTPException(502, str(e)) from e
+    except Exception as e:  # network errors etc.
+        raise HTTPException(502, f"ComfyUI at {svc.base_url}: {e}") from e
+    if not outputs:
+        raise HTTPException(502, "ComfyUI finished without saving an image")
+    return {"prompt": prompt, "seed": workflow["7"]["inputs"]["seed"], "used_controlnet": "12" in workflow,
+            "notes": notes, "outputs": [{"name": p.name, "url": media_url(p)} for p in outputs]}

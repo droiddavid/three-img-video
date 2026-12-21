@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     ollama_num_ctx: int = 16384
 
     # ComfyUI (image workflows)
-    comfyui_url: str = "http://127.0.0.1:8188"
+    comfyui_url: str = "http://127.0.0.1:8000"  # ComfyUI Desktop default; the portable/git install uses 8188
     comfyui_timeout_s: float = 900.0
 
     # MiniMax (image -> video). Set MINIMAX_VIDEO_MODEL to the H3 model id once it is on your account.

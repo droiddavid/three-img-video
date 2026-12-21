@@ -2,7 +2,7 @@ import type { SceneSpec } from '../types/scene';
 
 /** Shown on first load so the viewer works before Ollama is involved. */
 export const sampleScene: SceneSpec = {
-  title: 'Sample: three-wall living room',
+  title: 'Three-wall living room',
   plan: [
     'Room 5 m wide by 4 m deep, walls 2.8 m high',
     'Back wall at z = -2, side walls at x = ±2.5, front left open',

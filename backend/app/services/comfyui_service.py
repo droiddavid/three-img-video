@@ -6,6 +6,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
+from app.services.model_family import model_family
 
 
 class ComfyUIError(RuntimeError):
@@ -20,11 +21,12 @@ class ComfyUIService:
     string input that is exactly "{{prompt}}" gets the prompt.
     """
 
-    def __init__(self, base_url: str | None = None):
+    def __init__(self, base_url: str | None = None, transport: httpx.AsyncBaseTransport | None = None):
         self.base_url = (base_url or settings.comfyui_url).rstrip("/")
+        self._transport = transport  # injectable for tests
 
     def _client(self, timeout: float = 30.0) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=self.base_url, timeout=timeout)
+        return httpx.AsyncClient(base_url=self.base_url, timeout=timeout, transport=self._transport)
 
     async def status(self) -> dict:
         try:
@@ -34,6 +36,35 @@ class ComfyUIService:
                 return {"online": True, **r.json()}
         except httpx.HTTPError as e:
             return {"online": False, "error": str(e)}
+
+    async def options(self) -> dict:
+        """Checkpoints and ControlNet models installed in ComfyUI."""
+        async def names(c: httpx.AsyncClient, node: str, field: str) -> list[str]:
+            r = await c.get(f"/object_info/{node}")
+            if r.status_code != 200:
+                return []
+            spec = r.json().get(node, {}).get("input", {}).get("required", {}).get(field)
+            if not spec:
+                return []
+            first = spec[0]
+            # Older ComfyUI: [[names...]]; newer combo format: ["COMBO", {"options": [...]}]
+            if isinstance(first, list):
+                return first
+            if len(spec) > 1 and isinstance(spec[1], dict):
+                return spec[1].get("options", [])
+            return []
+
+        try:
+            async with self._client(15) as c:
+                ckpts = await names(c, "CheckpointLoaderSimple", "ckpt_name")
+                cns = await names(c, "ControlNetLoader", "control_net_name")
+                return {
+                    "online": True,
+                    "checkpoints": [{"name": n, "family": model_family(n)} for n in ckpts],
+                    "controlnets": [{"name": n, "family": model_family(n)} for n in cns],
+                }
+        except httpx.HTTPError as e:
+            return {"online": False, "error": str(e), "checkpoints": [], "controlnets": []}
 
     async def upload_image(self, path: Path) -> str:
         async with self._client() as c:
@@ -45,7 +76,7 @@ class ComfyUIService:
         async with self._client() as c:
             r = await c.post("/prompt", json={"prompt": workflow, "client_id": str(uuid.uuid4())})
             if r.status_code != 200:
-                raise ComfyUIError(f"ComfyUI rejected the workflow: {r.text[:800]}")
+                raise ComfyUIError(summarise_rejection(r.text))
             return r.json()["prompt_id"]
 
     async def wait_for(self, prompt_id: str, poll_s: float = 1.5) -> dict:
@@ -59,7 +90,7 @@ class ComfyUIService:
                 if hist and hist.get("status", {}).get("completed"):
                     return hist
                 if hist and hist.get("status", {}).get("status_str") == "error":
-                    raise ComfyUIError(f"Workflow failed: {hist['status']}")
+                    raise ComfyUIError(summarise_error(hist["status"]))
                 await asyncio.sleep(poll_s)
         raise ComfyUIError("Timed out waiting for ComfyUI")
 
@@ -77,12 +108,12 @@ class ComfyUIService:
         return saved
 
     async def run_workflow(self, workflow: dict[str, Any], dest_dir: Path, input_image: Path | None = None, prompt: str = "") -> list[Path]:
-        if input_image is not None:
-            name = await self.upload_image(input_image)
-            workflow = _substitute(workflow, "{{input_image}}", name)
-        if prompt:
-            workflow = _substitute(workflow, "{{prompt}}", prompt)
         try:
+            if input_image is not None:
+                name = await self.upload_image(input_image)
+                workflow = _substitute(workflow, "{{input_image}}", name)
+            if prompt:
+                workflow = _substitute(workflow, "{{prompt}}", prompt)
             pid = await self.queue_prompt(workflow)
             hist = await self.wait_for(pid)
         except httpx.HTTPError as e:
@@ -98,3 +129,29 @@ def _substitute(obj: Any, token: str, value: str) -> Any:
     if obj == token:
         return value
     return obj
+
+
+def summarise_error(status: dict) -> str:
+    """Turn ComfyUI's execution_error payload (with tensors and tracebacks) into one readable line."""
+    for kind, data in status.get("messages", []):
+        if kind == "execution_error":
+            msg = str(data.get("exception_message", "")).strip().split("\n")[0]
+            return f"ComfyUI failed in {data.get('node_type', 'a node')} (node {data.get('node_id', '?')}): {msg}"
+        if kind == "execution_interrupted":
+            return "ComfyUI run was interrupted"
+    return "ComfyUI reported an error"
+
+
+def summarise_rejection(text: str) -> str:
+    """ComfyUI /prompt validation errors -> short text."""
+    import json
+
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return f"ComfyUI rejected the workflow: {text[:300]}"
+    parts = [data.get("error", {}).get("message", "Workflow rejected")]
+    for node_id, node in (data.get("node_errors") or {}).items():
+        for err in node.get("errors", [])[:2]:
+            parts.append(f"{node.get('class_type', node_id)}: {err.get('message')} {err.get('details', '')}".strip())
+    return "ComfyUI rejected the workflow: " + "; ".join(parts)[:600]

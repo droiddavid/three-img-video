@@ -8,6 +8,8 @@ import type { SceneSpec } from '../types/scene';
 export interface SceneHandle {
   /** Current view as a PNG blob. */
   snapshot: () => Promise<Blob>;
+  /** Same view as a depth map (near = white, far = black), for a depth ControlNet. */
+  depthPass: () => Promise<Blob>;
   /** Orbit the camera once around the target and return JPEG frames. */
   captureTurntable: (frames: number, onProgress?: (i: number) => void) => Promise<Blob[]>;
 }
@@ -124,6 +126,47 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
       snapshot: async () => {
         gl.render(scene, camera);
         return toBlob('image/png');
+      },
+      depthPass: async () => {
+        const group = root.current;
+        const box = group ? new THREE.Box3().setFromObject(group) : new THREE.Box3();
+        // Tight near/far around the scene gives the depth map its full contrast.
+        let near = Infinity;
+        let far = 0;
+        const view = camera.matrixWorldInverse;
+        camera.updateMatrixWorld();
+        for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
+          const d = -new THREE.Vector3(x, y, z).applyMatrix4(view).z;
+          near = Math.min(near, d);
+          far = Math.max(far, d);
+        }
+        near = Math.max(0.01, near);
+        if (!(far > near)) far = near + 10;
+        const material = new THREE.ShaderMaterial({
+          uniforms: { uNear: { value: near }, uFar: { value: far } },
+          vertexShader: 'varying float vZ; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vZ = -mv.z; gl_Position = projectionMatrix * mv; }',
+          fragmentShader: 'uniform float uNear; uniform float uFar; varying float vZ; void main(){ float d = clamp((vZ-uNear)/(uFar-uNear),0.0,1.0); gl_FragColor = vec4(vec3(1.0-d),1.0); }',
+        });
+        const hidden: THREE.Object3D[] = [];
+        scene.traverse((o) => {
+          if ((o as THREE.GridHelper).isLineSegments && o.visible) {
+            o.visible = false;
+            hidden.push(o);
+          }
+        });
+        const bg = scene.background;
+        scene.background = new THREE.Color('#000000');
+        scene.overrideMaterial = material;
+        try {
+          gl.render(scene, camera);
+          return await toBlob('image/png');
+        } finally {
+          scene.overrideMaterial = null;
+          scene.background = bg;
+          hidden.forEach((o) => (o.visible = true));
+          material.dispose();
+          gl.render(scene, camera);
+        }
       },
       captureTurntable: async (frames, onProgress) => {
         capturing.current = true;
