@@ -99,27 +99,14 @@ export function makeWorld(objects: SceneObject[], camera?: [number, number, numb
   };
 }
 
-/** Things that always stand on the floor / ground, whatever y the model gave. */
-const STANDING = new Set([
-  'wall', 'door', 'sofa', 'chair', 'table', 'bed', 'shelf', 'cabinet', 'rug',
-  'castle', 'keep', 'tower', 'castle_wall', 'gatehouse', 'house', 'tree', 'bush', 'rock', 'water',
-]);
-/** Small things that may stand on a support (table, counter, shelf) if the model put them at about its height. */
-const PLACEABLE = new Set(['lamp', 'plant', 'box', 'sphere', 'cylinder', 'cone', 'torus', 'tv']);
-/** Things hung on walls: keep the model's height but keep them between floor and ceiling. */
-const MOUNTED = new Set(['window', 'picture']);
-const SUPPORTS = new Set(['table', 'cabinet', 'shelf', 'bed', 'sofa']);
+/** Objects that are terrain-like layers, not solid things another object can rest on. */
+const NOT_SUPPORT = new Set(['terrain', 'forest', 'path', 'water', 'rug', 'plane', 'ceiling']);
+/** Default attachment when the model gives none (a window is on a wall in any scene). */
+const DEFAULT_ATTACH: Record<string, string> = { window: 'wall', picture: 'wall' };
 
 function footprintContains(o: SceneObject, x: number, z: number, pad = 0) {
   const [lx, lz] = toLocal(o, x, z);
   return Math.abs(lx) <= o.size[0] / 2 + pad && Math.abs(lz) <= o.size[2] / 2 + pad;
-}
-
-/** Top of the floor slab(s) under a point, or -Infinity if there is none. */
-function floorTop(objects: SceneObject[], x: number, z: number) {
-  let top = -Infinity;
-  for (const f of objects) if (f.kind === 'floor' && footprintContains(f, x, z, 0.3)) top = Math.max(top, floorY(f) + f.size[1]);
-  return top;
 }
 
 /** Floors sit at y = 0 unless the model clearly meant an upper storey. */
@@ -127,51 +114,52 @@ function floorY(f: SceneObject) {
   return f.position[1] >= 2 ? f.position[1] : 0;
 }
 
-/** Height of the walls (for ceilings and to keep pictures / windows below the top). */
-function wallTop(objects: SceneObject[], base: number) {
-  const walls = objects.filter((o) => o.kind === 'wall');
-  return walls.length ? base + Math.max(...walls.map((w) => w.size[1])) : base + 2.7;
-}
-
 /**
- * World-space y for an object's base. Models often give the centre height or a random y, so:
- * standing things go on the floor / ground, small things go on a support they were put near,
- * wall-mounted things stay between floor and ceiling, ceilings go on top of the walls.
- * On a named terrain ("on"), y is the height above the terrain surface.
+ * Gravity for any scene. Models often give an object's centre height, or a rough y, so the app works out
+ * where each thing really rests: on the highest surface under it (terrain, a floor, or the top of another
+ * object) that is at or below where the model put it. Only things explicitly attached to a wall or ceiling
+ * (attach = "wall" / "ceiling") keep a height in the air. Nothing here depends on the kind of scene.
+ * Returns the final world y of every object's base, by id.
  */
-export function groundedY(o: SceneObject, world: World, objects: SceneObject[]) {
-  const [x, y, z] = o.position;
-  if (o.kind === 'terrain' || o.kind === 'forest' || o.kind === 'path') return y;
-  if (o.kind === 'floor') return floorY(o);
-  if (o.on && objects.some((t) => t.id === o.on && t.kind === 'terrain')) return world.heightAt(x, z) + Math.max(0, y);
-
-  const ft = floorTop(objects, x, z);
-  const base = ft > -Infinity ? ft : 0;
-  const ground = world.hasTerrain ? Math.max(base, world.heightAt(x, z)) : base;
-  const h = o.size[1];
-
-  if (o.kind === 'ceiling') return wallTop(objects, ft > -Infinity ? ft : 0);
-  // Wall-hung cabinets / shelves: short units the model put well above the floor stay up there.
-  if ((o.kind === 'cabinet' || o.kind === 'shelf') && h <= 1.2 && y >= ground + 1.0) {
-    return Math.min(y, wallTop(objects, ground) - h);
-  }
-  if (STANDING.has(o.kind)) return ground;
-  if (MOUNTED.has(o.kind)) {
-    const top = wallTop(objects, ground);
-    // y might be the bottom edge or the centre; either way keep the whole thing on the wall.
-    return Math.min(Math.max(y, ground + 0.3), top - h - 0.1);
-  }
-  if (PLACEABLE.has(o.kind)) {
-    // On a support if it was placed at (or near) the support's top and over its footprint.
-    let best = ground;
-    for (const s of objects) {
-      if (!SUPPORTS.has(s.kind) || s === o || !footprintContains(s, x, z)) continue;
-      const top = groundedY(s, world, objects) + s.size[1];
-      if (y >= top - 0.5 * Math.max(h, 0.4) - 0.3) best = Math.max(best, top);
+export function settle(objects: SceneObject[], world: World): Map<string, number> {
+  const out = new Map<string, number>();
+  const placed: { o: SceneObject; top: number }[] = [];
+  const surfaceUnder = (o: SceneObject, limit: number) => {
+    const [x, , z] = o.position;
+    let best = world.hasTerrain ? world.heightAt(x, z) : 0;
+    for (const p of placed) {
+      if (p.o === o || NOT_SUPPORT.has(p.o.kind) || !footprintContains(p.o, x, z)) continue;
+      if (p.top <= limit && p.top > best) best = p.top;
     }
-    return y > best + 0.6 && o.kind !== 'tv' && o.kind !== 'lamp' && o.kind !== 'plant' ? y : best;
+    return best;
+  };
+  const ceilingOver = (o: SceneObject, ground: number) => {
+    const walls = objects.filter((w) => w.kind === 'wall');
+    return ground + (walls.length ? Math.max(...walls.map((w) => w.size[1])) : 2.7);
+  };
+
+  // Lowest first, so supports are placed before what rests on them.
+  const order = [...objects].sort((a, b) => a.position[1] - b.position[1]);
+  for (const o of order) {
+    const [x, y, z] = o.position;
+    const h = o.size[1];
+    let fy: number;
+    if (o.kind === 'terrain' || o.kind === 'forest' || o.kind === 'path') fy = y;
+    else if (o.kind === 'floor') fy = floorY(o);
+    else if (o.on && objects.some((t) => t.id === o.on && t.kind === 'terrain')) fy = world.heightAt(x, z) + Math.max(0, y);
+    else {
+      const attach = (o.attach ?? DEFAULT_ATTACH[o.kind] ?? (o.kind === 'ceiling' ? 'ceiling' : 'none')).toLowerCase();
+      const ground = surfaceUnder(o, -Infinity);
+      const floorLevel = Math.max(ground, surfaceUnder(o, ground + 0.15)); // the floor slab, not furniture
+      if (o.kind === 'ceiling') fy = ceilingOver(o, floorLevel);
+      else if (attach === 'ceiling') fy = ceilingOver(o, floorLevel) - h;
+      else if (attach === 'wall') fy = Math.min(Math.max(y, floorLevel + 0.1), ceilingOver(o, floorLevel) - h - 0.05);
+      else fy = Math.max(floorLevel, surfaceUnder(o, y + 0.1)); // rests on whatever it was put on (or the floor)
+    }
+    out.set(o.id, fy);
+    placed.push({ o, top: fy + h });
   }
-  return Math.max(y, ground);
+  return out;
 }
 
 /** Is this an indoor scene (rooms) rather than a landscape? */

@@ -5,7 +5,7 @@ const http = axios.create({ baseURL: '/api' });
 
 export interface Status {
   ollama: { online: boolean; models: string[]; default_model: string; error?: string };
-  comfyui: { online: boolean; url: string };
+  comfyui: { online: boolean; url: string; configured_url?: string; error?: string | null };
   minimax: { configured: boolean; model: string };
   ffmpeg: { available: boolean };
 }

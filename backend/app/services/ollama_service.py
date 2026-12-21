@@ -169,6 +169,21 @@ class OllamaService:
         text = await self.chat([{"role": "user", "content": prompt}], model=model)
         return {"model": model or self.model, "response": text}
 
+    async def image_prompt(self, prompt: str, instructions: str = "", model: str | None = None) -> str:
+        """Turn the user's idea into a prompt for a text-to-image model (Stable Diffusion style)."""
+        ask = (
+            "Write ONE prompt for a text-to-image model (Stable Diffusion) that shows the idea below as a single, "
+            "detailed image. Use comma-separated descriptive phrases, at most 70 words: the main subject and its parts, "
+            "the setting, composition and camera viewpoint, lighting, materials and colours, and the style. "
+            "Use the style the user asks for; if they name none, make it a realistic photograph. "
+            "Output only the prompt, no quotes, no explanation.\n\n"
+            f"IDEA: {prompt.strip()}"
+        )
+        if instructions.strip():
+            ask += f"\nDETAILS: {instructions.strip()}"
+        text = await self.chat([{"role": "user", "content": ask}], model=model, step="writing the image prompt", num_predict=300)
+        return text.strip().strip('"').strip()
+
     async def describe_images(
         self,
         images_b64: list[str],

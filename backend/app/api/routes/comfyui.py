@@ -9,12 +9,16 @@ from app.services.comfyui_service import ComfyUIError, ComfyUIService
 from app.services.model_family import is_shape_mismatch, model_family
 from app.services.comfyui_workflows import (
     DEFAULT_NEGATIVE,
+    TXT2IMG_NEGATIVE,
     h3_still_prompt,
     h3_still_workflow,
     photoreal_prompt,
     photoreal_workflow,
     snap_dims,
+    txt2img_size,
+    txt2img_workflow,
 )
+from app.services.ollama_service import OllamaError, OllamaService
 
 router = APIRouter(prefix="/comfyui", tags=["comfyui"])
 
@@ -41,6 +45,64 @@ class PhotorealRequest(BaseModel):
     cfg: float = Field(6.0, ge=1.0, le=30.0)
     seed: int | None = None
     megapixels: float = Field(1.0, ge=0.25, le=4.0)
+
+
+class GenerateImagesRequest(BaseModel):
+    prompt: str
+    instructions: str = ""
+    count: int = Field(4, ge=1, le=8)
+    checkpoint: str | None = None  # default: the first SDXL checkpoint, else the first one
+    aspect: str = "landscape"  # landscape | square | portrait
+    ai_prompt: bool = True  # let the Ollama model rewrite prompt + instructions into an image prompt
+    model: str | None = None  # Ollama model for that
+    image_prompt: str | None = None  # use this exact prompt (skips the rewrite)
+    negative: str | None = None
+    steps: int | None = Field(None, ge=1, le=100)
+    seed: int | None = None
+
+
+@router.post("/generate-images")
+async def generate_images(req: GenerateImagesRequest):
+    """Prompt + instructions -> several different images, generated locally with a ComfyUI checkpoint."""
+    if not req.prompt.strip() and not (req.image_prompt or "").strip():
+        raise HTTPException(400, "Prompt is empty")
+    svc = ComfyUIService()
+    checkpoints = await svc.combo("CheckpointLoaderSimple", "ckpt_name")
+    if not checkpoints:
+        raise HTTPException(502, f"ComfyUI at {svc.base_url} is not reachable or has no checkpoints.")
+    checkpoint = req.checkpoint if req.checkpoint in checkpoints else (
+        next((c for c in checkpoints if model_family(c) == "sdxl"), None) or checkpoints[0])
+    family = model_family(checkpoint)
+
+    notes: list[str] = []
+    prompt = (req.image_prompt or "").strip()
+    if not prompt:
+        raw = ", ".join(x.strip() for x in (req.prompt, req.instructions) if x.strip())
+        prompt = raw
+        if req.ai_prompt:
+            try:
+                prompt = await OllamaService().image_prompt(req.prompt, req.instructions, req.model or None) or raw
+            except OllamaError as e:
+                notes.append(f"Used your text as-is: the image-prompt writer failed ({e}).")
+
+    width, height = txt2img_size(family if family in ("sdxl", "sd15") else "sdxl", req.aspect)
+    wf = txt2img_workflow(
+        checkpoint=checkpoint, prompt=prompt, negative=req.negative or TXT2IMG_NEGATIVE, count=req.count,
+        width=width, height=height, steps=req.steps or (28 if family != "sd15" else 30),
+        cfg=5.5 if family != "sd15" else 7.0, seed=req.seed,
+    )
+    try:
+        outputs = await svc.run_workflow(wf, settings.images_dir)
+    except ComfyUIError as e:
+        raise HTTPException(502, str(e)) from e
+    except Exception as e:
+        raise HTTPException(502, f"ComfyUI at {svc.base_url}: {e}") from e
+    if not outputs:
+        raise HTTPException(502, "ComfyUI finished without saving an image")
+    outputs.sort(key=lambda p: p.name.split("_gen_")[-1])
+    return {"prompt": prompt, "checkpoint": checkpoint, "checkpoints": checkpoints, "width": width, "height": height,
+            "seed": wf["10"]["inputs"]["seed"], "notes": notes,
+            "outputs": [{"name": p.name, "url": media_url(p)} for p in outputs]}
 
 
 @router.get("/status")

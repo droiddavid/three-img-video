@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, type ComponentRef, type RefObject } from 'r
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
-import { buildObject, makeWorld } from '../three/builders';
+import { buildObject, makeWorld, settle } from '../three/builders';
 import { isIndoor } from '../three/world';
 import type { SceneSpec } from '../types/scene';
 
@@ -78,8 +78,9 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
     // Draw order: ground first, then structures, then vegetation.
     const order = (k: string) => (k === 'terrain' ? 0 : k === 'water' || k === 'path' ? 1 : k === 'forest' ? 3 : 2);
     const objs = [...spec.objects].sort((a, b) => order(a.kind) - order(b.kind));
+    const ys = settle(spec.objects, world);
     return objs.map((o) => {
-      const g = buildObject(o, tex, world, spec.objects);
+      const g = buildObject(o, tex, world, ys.get(o.id) ?? o.position[1]);
       g.userData.finalY = g.position.y;
       g.scale.setScalar(o.kind === 'terrain' ? 1 : 0.001);
       g.visible = false;

@@ -3,7 +3,7 @@ import type { SceneObject } from '../types/scene';
 import { buildCastle, buildCastleWall, buildGatehouse, buildHouse, buildKeep, buildPath, buildTower, buildWater } from './buildings';
 import { groundTexture } from './procedural';
 import { buildBush, buildForest, buildRock, buildTree } from './vegetation';
-import { buildTerrain, groundedY, makeWorld, type World } from './world';
+import { buildTerrain, makeWorld, settle, type World } from './world';
 
 /**
  * Turns one SceneObject into a THREE.Group.
@@ -309,18 +309,17 @@ const builders: Record<string, Builder> = {
   },
 };
 
-export { makeWorld };
+export { makeWorld, settle };
 export type { World };
 
 /**
  * Builds one object. `world` (from makeWorld over all objects) supplies the ground height, so
  * objects sit on hills, and forests and paths follow the terrain.
  */
-export function buildObject(o: SceneObject, tex: TextureLookup, world: World, all: SceneObject[]): THREE.Group {
+export function buildObject(o: SceneObject, tex: TextureLookup, world: World, y: number): THREE.Group {
   const g = new THREE.Group();
   g.name = o.id;
   g.userData = { id: o.id, label: o.label, kind: o.kind, group: o.group ?? null };
-  const y = groundedY(o, world, all);
   (builders[o.kind] ?? builders.box)(o, g, tex, { world, y });
   g.position.set(o.position[0], y, o.position[2]);
   // Forests and paths are laid out in world axes, so they ignore rotation.

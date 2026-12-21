@@ -29,6 +29,19 @@ interface Props {
   comfyOnline: boolean;
 }
 
+/** Why image generation may not work right now (shown under the button; the button itself stays usable). */
+function comfyHint(status: Status | null, prompt: string): string | null {
+  if (!prompt.trim()) return 'Type a prompt first.';
+  if (!status) return 'The backend is not answering on port 8002. Start it with python run.py.';
+  const c = status.comfyui;
+  if (c.online) {
+    return c.configured_url && c.url !== c.configured_url
+      ? `Using ComfyUI at ${c.url} (backend\\.env says ${c.configured_url}; update COMFYUI_URL to match).`
+      : null;
+  }
+  return `ComfyUI is not answering at ${c.url}. Is ComfyUI Desktop open (and finished starting)? The button still works and will retry.`;
+}
+
 const EXAMPLE_PROMPT = 'Build a room with three walls leaving one open. Place a sofa in the room and 1 window.';
 
 export default function PromptPanel({
@@ -90,8 +103,8 @@ export default function PromptPanel({
       <div className="gen-row">
         <button
           type="button"
-          disabled={generatingImages || !prompt.trim() || !comfyOnline}
-          title={comfyOnline ? 'Generate images from the prompt and instructions with ComfyUI' : 'ComfyUI is not running'}
+          disabled={generatingImages || !prompt.trim()}
+          title={comfyHint(status, prompt) ?? 'Generate images from the prompt and instructions with ComfyUI'}
           onClick={() => onGenerateImages({ prompt, instructions, model, count })}
         >
           {generatingImages ? 'Generating images…' : 'Generate images'}
@@ -100,7 +113,7 @@ export default function PromptPanel({
           {[4, 6, 8].map((n) => <option key={n} value={n}>{n}</option>)}
         </select>
       </div>
-      {!comfyOnline && <p className="hint">Start ComfyUI to generate images.</p>}
+      {comfyHint(status, prompt) && <p className={comfyOnline || !prompt.trim() ? 'hint' : 'error'}>{comfyHint(status, prompt)}</p>}
 
       <label>Reference images (optional)</label>
       <div

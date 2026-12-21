@@ -13,6 +13,12 @@ class ComfyUIError(RuntimeError):
     pass
 
 
+# ComfyUI Desktop listens on 8000 by default, the portable / git install on 8188. If COMFYUI_URL doesn't answer
+# but one of these does, the app uses it (and the status panel says so) instead of silently doing nothing.
+_FALLBACKS = ["http://127.0.0.1:8188", "http://127.0.0.1:8000", "http://localhost:8188", "http://localhost:8000"]
+_detected: str | None = None
+
+
 class ComfyUIService:
     """Runs API-format workflows on a ComfyUI server.
 
@@ -22,20 +28,32 @@ class ComfyUIService:
     """
 
     def __init__(self, base_url: str | None = None, transport: httpx.AsyncBaseTransport | None = None):
-        self.base_url = (base_url or settings.comfyui_url).rstrip("/")
+        self.base_url = (base_url or _detected or settings.comfyui_url).rstrip("/")
+        self._explicit = base_url is not None
         self._transport = transport  # injectable for tests
 
     def _client(self, timeout: float = 30.0) -> httpx.AsyncClient:
         return httpx.AsyncClient(base_url=self.base_url, timeout=timeout, transport=self._transport)
 
     async def status(self) -> dict:
-        try:
-            async with self._client(5) as c:
-                r = await c.get("/system_stats")
-                r.raise_for_status()
-                return {"online": True, **r.json()}
-        except httpx.HTTPError as e:
-            return {"online": False, "error": str(e)}
+        global _detected
+        configured = settings.comfyui_url.rstrip("/")
+        candidates = [self.base_url] if (self._explicit or self._transport) else list(dict.fromkeys([configured, *_FALLBACKS]))
+        first_error = ""
+        for url in candidates:
+            try:
+                async with httpx.AsyncClient(base_url=url, timeout=8, transport=self._transport) as c:
+                    r = await c.get("/system_stats")
+                    r.raise_for_status()
+                    stats = r.json()
+            except (httpx.HTTPError, ValueError) as e:
+                first_error = first_error or f"{type(e).__name__}: {e}"
+                continue
+            if not (self._explicit or self._transport):
+                _detected = None if url == configured else url
+                self.base_url = url
+            return {"online": True, "url": url, "configured_url": configured, **stats}
+        return {"online": False, "url": self.base_url, "configured_url": configured, "error": first_error or "no answer"}
 
     async def options(self) -> dict:
         """Checkpoints and ControlNet models installed in ComfyUI."""

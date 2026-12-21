@@ -69,6 +69,56 @@ def photoreal_workflow(
 
 
 
+TXT2IMG_NEGATIVE = (
+    "blurry, lowres, jpeg artifacts, deformed, distorted, bad anatomy, extra limbs, duplicate, cropped, "
+    "text, watermark, logo, signature, frame, border"
+)
+
+# Width x height per model family and aspect; multiples of 64, ~1 MP for SDXL, ~0.4 MP for SD1.5.
+_SIZES = {
+    "sdxl": {"landscape": (1216, 832), "square": (1024, 1024), "portrait": (832, 1216)},
+    "sd15": {"landscape": (768, 512), "square": (512, 512), "portrait": (512, 768)},
+}
+
+
+def txt2img_size(family: str, aspect: str) -> tuple[int, int]:
+    table = _SIZES.get(family, _SIZES["sdxl"])
+    return table.get(aspect, table["landscape"])
+
+
+def txt2img_workflow(
+    *,
+    checkpoint: str,
+    prompt: str,
+    negative: str = TXT2IMG_NEGATIVE,
+    count: int = 4,
+    width: int = 1216,
+    height: int = 832,
+    steps: int = 28,
+    cfg: float = 5.5,
+    seed: int | None = None,
+    sampler: str = "dpmpp_2m",
+    scheduler: str = "karras",
+) -> dict:
+    """Text -> `count` different images (one sampler per image, different seeds, so an 8 GB GPU never holds a batch)."""
+    seed = random.randint(0, 2**48) if seed is None else seed
+    wf: dict = {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": checkpoint}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": ["1", 1]}},
+        "4": {"class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
+    }
+    for i in range(count):
+        k, d, sv = f"{10 + i * 3}", f"{11 + i * 3}", f"{12 + i * 3}"
+        wf[k] = {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "seed": seed + i * 7919, "steps": steps, "cfg": cfg,
+            "sampler_name": sampler, "scheduler": scheduler,
+            "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0], "denoise": 1.0}}
+        wf[d] = {"class_type": "VAEDecode", "inputs": {"samples": [k, 0], "vae": ["1", 2]}}
+        wf[sv] = {"class_type": "SaveImage", "inputs": {"images": [d, 0], "filename_prefix": f"three_img_video/gen_{i + 1}"}}
+    return wf
+
+
 # ---------------------------------------------------------------------------
 # Local MiniMax H3 (open weights, runs inside ComfyUI, no account needed).
 # Mirrors David's "Minimax H3 Ref 2 Img 2 Video" workflow: ref2va UNET + turbo LoRA,

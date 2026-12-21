@@ -24,7 +24,12 @@ async def status() -> dict:
     comfy = await ComfyUIService().status()
     return {
         "ollama": ollama,
-        "comfyui": {"online": comfy.get("online", False), "url": settings.comfyui_url},
+        "comfyui": {
+            "online": comfy.get("online", False),
+            "url": comfy.get("url", settings.comfyui_url),
+            "configured_url": settings.comfyui_url,
+            "error": comfy.get("error"),
+        },
         "minimax": {"configured": bool(settings.minimax_api_key), "model": settings.minimax_video_model},
         "ffmpeg": {"available": FFmpegService().available()},
     }
