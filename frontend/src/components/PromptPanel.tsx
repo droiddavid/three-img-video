@@ -112,7 +112,7 @@ export default function PromptPanel({ status, stage, hasScene, images, onImagesC
           ))}
         </select>
       ) : (
-        <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="gemma4" />
+        <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="gemma4:e4b" />
       )}
       {images.length > 0 && <p className="hint">Images need a vision model, such as gemma4 or qwen3.5.</p>}
 

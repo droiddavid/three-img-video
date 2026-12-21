@@ -14,6 +14,10 @@ ObjectKind = Literal[
     "floor", "wall", "window", "door", "ceiling",
     # furniture / props
     "sofa", "chair", "table", "bed", "shelf", "cabinet", "lamp", "plant", "rug", "picture", "tv",
+    # outdoor / landscape (procedural, detailed)
+    "terrain", "water", "rock", "tree", "bush", "forest", "path",
+    # buildings (procedural, detailed)
+    "castle", "keep", "tower", "castle_wall", "gatehouse", "house",
     # primitives
     "box", "sphere", "cylinder", "cone", "torus", "plane",
 ]
@@ -40,6 +44,27 @@ class SceneObject(BaseModel):
     color: str = "#cccccc"
     secondary_color: str | None = None
     image_index: int | None = None  # index of an uploaded image to use as a texture (picture, tv, rug, wall)
+    group: str | None = None  # logical group, e.g. "castle" or "jungle" (scene hierarchy; actors can target groups later)
+    on: str | None = None  # id of a terrain object: position y is then height above that terrain's surface
+    count: int | None = None  # forest: number of trees; castle: number of towers
+    style: str | None = None  # variant, e.g. tree "palm" / terrain "mountain" / tower "conical"
+    seed: int | None = None  # varies procedural detail
+
+    @field_validator("count", mode="before")
+    @classmethod
+    def _count(cls, v):
+        try:
+            return max(0, min(400, int(v))) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @field_validator("style", "group", "on", mode="before")
+    @classmethod
+    def _str(cls, v):
+        if v is None:
+            return None
+        v = str(v).strip()
+        return v or None
 
     @field_validator("kind", mode="before")
     @classmethod
@@ -84,9 +109,18 @@ class SceneSpec(BaseModel):
     title: str = "Untitled scene"
     plan: list[str] = Field(default_factory=list)
     background: str = "#1b1d22"
+    fog: float = 0.0  # exponential fog density (0 = none, 0.003 light haze, 0.008 jungle mist)
     camera: SceneCamera = Field(default_factory=SceneCamera)
     lights: list[SceneLight] = Field(default_factory=list)
     objects: list[SceneObject] = Field(default_factory=list)
+
+    @field_validator("fog", mode="before")
+    @classmethod
+    def _fog(cls, v):
+        try:
+            return max(0.0, min(0.08, float(v)))
+        except (TypeError, ValueError):
+            return 0.0
 
 
 def ollama_json_schema() -> dict:
@@ -98,6 +132,7 @@ def ollama_json_schema() -> dict:
             "title": {"type": "string"},
             "plan": {"type": "array", "items": {"type": "string"}},
             "background": {"type": "string"},
+            "fog": {"type": "number"},
             "camera": {
                 "type": "object",
                 "properties": {"position": vec3, "target": vec3},
@@ -130,6 +165,10 @@ def ollama_json_schema() -> dict:
                         "color": {"type": "string"},
                         "secondary_color": {"type": "string"},
                         "image_index": {"type": "integer"},
+                        "group": {"type": "string"},
+                        "on": {"type": "string"},
+                        "count": {"type": "integer"},
+                        "style": {"type": "string"},
                     },
                     "required": ["id", "kind", "position", "rotation", "size", "color"],
                 },

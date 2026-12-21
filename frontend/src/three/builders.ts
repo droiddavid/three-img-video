@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import type { SceneObject } from '../types/scene';
+import { buildCastle, buildCastleWall, buildGatehouse, buildHouse, buildKeep, buildPath, buildTower, buildWater } from './buildings';
+import { groundTexture } from './procedural';
+import { buildBush, buildForest, buildRock, buildTree } from './vegetation';
+import { buildTerrain, groundedY, makeWorld, type World } from './world';
 
 /**
  * Turns one SceneObject into a THREE.Group.
@@ -48,9 +52,29 @@ function darken(hex: string, amount = 0.35) {
   return '#' + new THREE.Color(hex).lerp(new THREE.Color('#000000'), amount).getHexString();
 }
 
-type Builder = (o: SceneObject, g: THREE.Group, tex: TextureLookup) => void;
+interface Ctx {
+  world: World;
+  /** Final world-space y of the object's origin. */
+  y: number;
+}
+
+type Builder = (o: SceneObject, g: THREE.Group, tex: TextureLookup, ctx: Ctx) => void;
 
 const builders: Record<string, Builder> = {
+  terrain: (o, g) => buildTerrain(o, g, groundTexture()),
+  water: (o, g) => buildWater(o, g),
+  rock: (o, g) => buildRock(o, g),
+  tree: (o, g) => buildTree(o, g),
+  bush: (o, g) => buildBush(o, g),
+  forest: (o, g, _t, ctx) => buildForest(o, g, ctx.world, ctx.y),
+  path: (o, g, _t, ctx) => buildPath(o, g, ctx.world, ctx.y),
+  castle: (o, g) => buildCastle(o, g),
+  keep: (o, g) => buildKeep(o, g),
+  tower: (o, g) => buildTower(o, g),
+  castle_wall: (o, g) => buildCastleWall(o, g),
+  gatehouse: (o, g) => buildGatehouse(o, g),
+  house: (o, g) => buildHouse(o, g),
+
   floor: (o, g, tex) => {
     const [w, h, d] = o.size;
     g.add(box(w, h, d, mat(o.color, { map: tex(o.image_index) ?? undefined, roughness: 0.6 })));
@@ -285,12 +309,22 @@ const builders: Record<string, Builder> = {
   },
 };
 
-export function buildObject(o: SceneObject, tex: TextureLookup): THREE.Group {
+export { makeWorld };
+export type { World };
+
+/**
+ * Builds one object. `world` (from makeWorld over all objects) supplies the ground height, so
+ * objects sit on hills, and forests and paths follow the terrain.
+ */
+export function buildObject(o: SceneObject, tex: TextureLookup, world: World, all: SceneObject[]): THREE.Group {
   const g = new THREE.Group();
   g.name = o.id;
-  g.userData = { id: o.id, label: o.label, kind: o.kind };
-  (builders[o.kind] ?? builders.box)(o, g, tex);
-  g.position.set(...o.position);
-  g.rotation.set(o.rotation[0] * DEG, o.rotation[1] * DEG, o.rotation[2] * DEG);
-  return shadowed(g);
+  g.userData = { id: o.id, label: o.label, kind: o.kind, group: o.group ?? null };
+  const y = groundedY(o, world, all);
+  (builders[o.kind] ?? builders.box)(o, g, tex, { world, y });
+  g.position.set(o.position[0], y, o.position[2]);
+  // Forests and paths are laid out in world axes, so they ignore rotation.
+  if (o.kind !== 'forest' && o.kind !== 'path') g.rotation.set(o.rotation[0] * DEG, o.rotation[1] * DEG, o.rotation[2] * DEG);
+  if (o.kind === 'path') g.rotation.set(0, 0, 0);
+  return o.kind === 'terrain' ? g : shadowed(g);
 }

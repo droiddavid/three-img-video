@@ -56,7 +56,8 @@ async def generate_scene(
     if job:
         PROGRESS[job] = {"phase": "loading", "tokens": 0, "thinking_tokens": 0, "elapsed_s": 0}
     try:
-        spec = await OllamaService().design_scene(prompt, instructions, images_b64, current, model or None, on_progress=progress)
+        svc = OllamaService()
+        spec = await svc.design_scene(prompt, instructions, images_b64, current, model or None, on_progress=progress)
     except OllamaError as e:
         raise HTTPException(502, str(e)) from e
     finally:
@@ -65,7 +66,8 @@ async def generate_scene(
 
     scene_id = new_name("scene", "")
     record = {"id": scene_id, "prompt": prompt, "instructions": instructions, "model": model or settings.ollama_model,
-              "image_count": len(images_b64), "elapsed_s": elapsed, "scene": spec.model_dump()}
+              "image_count": len(images_b64), "image_description": svc.last_image_description,
+              "elapsed_s": elapsed, "scene": spec.model_dump()}
     (settings.scenes_dir / f"{scene_id}.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     return record
 

@@ -93,7 +93,7 @@ export const api = {
   },
 
   sceneProgress: (jobId: string) =>
-    http.get<{ phase: string; tokens?: number; thinking_tokens?: number; elapsed_s?: number }>(`/scenes/progress/${jobId}`).then((r) => r.data),
+    http.get<{ phase: string; tokens?: number; thinking_tokens?: number; elapsed_s?: number; tok_per_s?: number; gpu_pct?: number | null; step?: string }>(`/scenes/progress/${jobId}`).then((r) => r.data),
 
   validate: (scene: SceneSpec) => http.post<SceneSpec>('/scenes/validate', scene).then((r) => r.data),
 

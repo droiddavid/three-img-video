@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, type ComponentRef, type RefObject } from 'r
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
-import { buildObject } from '../three/builders';
+import { buildObject, makeWorld } from '../three/builders';
 import type { SceneSpec } from '../types/scene';
 
 export interface SceneHandle {
@@ -27,10 +27,18 @@ interface Props {
 
 export default function SceneView({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) {
   return (
-    <Canvas shadows camera={{ fov: 50, near: 0.05, far: 500 }} gl={{ preserveDrawingBuffer: true, antialias: true }} dpr={[1, 2]}>
+    <Canvas shadows camera={{ fov: 50, near: 0.05, far: 2000 }} gl={{ preserveDrawingBuffer: true, antialias: true }} dpr={[1, 2]}>
       <SceneContent spec={spec} buildKey={buildKey} imageUrls={imageUrls} handleRef={handleRef} onBuilt={onBuilt} />
     </Canvas>
   );
+}
+
+/** Keep the sun's direction but move it far enough out that its shadow box covers the whole scene. */
+function sunPos(p: [number, number, number], r: number): [number, number, number] {
+  const v = new THREE.Vector3(...p);
+  if (v.lengthSq() < 1e-6) v.set(4, 8, 6);
+  v.normalize().multiplyScalar(Math.max(r * 2, 15));
+  return [v.x, v.y, v.z];
 }
 
 const easeOutBack = (t: number) => {
@@ -57,25 +65,43 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
   }, [imageUrls]);
 
   // "Draw": build every object, hidden, then reveal one by one in useFrame.
+  const world = useMemo(() => makeWorld(spec.objects, spec.camera.position), [spec]);
   const built = useMemo(() => {
     const tex = (i: number | null | undefined) => (i == null ? null : textures[i] ?? null);
-    return spec.objects.map((o) => {
-      const g = buildObject(o, tex);
+    // Draw order: ground first, then structures, then vegetation.
+    const order = (k: string) => (k === 'terrain' ? 0 : k === 'water' || k === 'path' ? 1 : k === 'forest' ? 3 : 2);
+    const objs = [...spec.objects].sort((a, b) => order(a.kind) - order(b.kind));
+    return objs.map((o) => {
+      const g = buildObject(o, tex, world, spec.objects);
       g.userData.finalY = g.position.y;
-      g.scale.setScalar(0.001);
+      g.scale.setScalar(o.kind === 'terrain' ? 1 : 0.001);
       g.visible = false;
       return g;
     });
     // buildKey forces a rebuild even if the spec object is unchanged
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [spec, textures, buildKey]);
+  }, [spec, textures, buildKey, world]);
 
   useEffect(() => {
     const group = root.current;
     if (!group) return;
     group.clear();
-    built.forEach((g) => group.add(g));
+    // Hierarchy: root > group (e.g. "castle", "jungle") > object > named parts. Actors can address any level by name.
+    const groups = new Map<string, THREE.Group>();
+    built.forEach((g) => {
+      const name = (g.userData.group as string | null) || 'scene';
+      let parent = groups.get(name);
+      if (!parent) {
+        parent = new THREE.Group();
+        parent.name = `group:${name}`;
+        parent.userData = { group: name };
+        groups.set(name, parent);
+        group.add(parent);
+      }
+      parent.add(g);
+    });
     scene.background = new THREE.Color(spec.background || '#1b1d22');
+    scene.fog = spec.fog && spec.fog > 0 ? new THREE.FogExp2(spec.background || '#9fc3e0', spec.fog) : null;
     camera.position.set(...spec.camera.position);
     controls.current?.target.set(...spec.camera.target);
     camera.lookAt(...spec.camera.target);
@@ -108,6 +134,7 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
       const k = Math.min(1, local);
       if (k < 1) finished = false;
       g.visible = true;
+      if (g.userData.kind === 'terrain') return;
       g.scale.setScalar(Math.max(0.001, easeOutBack(k)));
       g.position.y = g.userData.finalY + (1 - Math.min(1, k * 1.4)) * 0.8;
     });
@@ -144,15 +171,36 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
       eyeLevel: () => {
         const group = root.current;
         if (!group) return;
+        if (world.hasTerrain) {
+          // Outdoors: stand on the ground at eye height (1.7 m), same bearing as now, looking at the subject.
+          const target = controls.current ? controls.current.target.clone() : new THREE.Vector3(...spec.camera.target);
+          const flat = camera.position.clone().sub(target).setY(0);
+          if (flat.lengthSq() < 1) flat.set(0, 0, 1);
+          const dist = Math.max(8, flat.length());
+          const p = target.clone().add(flat.normalize().multiplyScalar(dist));
+          p.y = world.heightAt(p.x, p.z) + 1.7;
+          if (controls.current) {
+            controls.current.autoRotate = false;
+          }
+          if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
+            (camera as THREE.PerspectiveCamera).fov = 60;
+            camera.updateProjectionMatrix();
+          }
+          camera.position.copy(p);
+          camera.lookAt(target);
+          controls.current?.update();
+          gl.render(scene, camera);
+          return;
+        }
         // Use walls/floor to find the room; fall back to everything.
         const roomBox = new THREE.Box3();
-        group.children.forEach((g) => {
+        built.forEach((g) => {
           if (['wall', 'floor'].includes(g.userData.kind)) roomBox.expandByObject(g);
         });
         const box = roomBox.isEmpty() ? new THREE.Box3().setFromObject(group) : roomBox;
         if (box.isEmpty()) return;
         const height = Math.max(2.4, box.max.y);
-        if (!group.getObjectByName('__auto_ceiling') && !group.children.some((g) => g.userData.kind === 'ceiling')) {
+        if (!group.getObjectByName('__auto_ceiling') && !built.some((g) => g.userData.kind === 'ceiling')) {
           const size = box.getSize(new THREE.Vector3());
           const ceil = new THREE.Mesh(
             new THREE.BoxGeometry(size.x, 0.05, size.z),
@@ -255,8 +303,9 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
         return out;
       },
     };
-  }, [gl, scene, camera, handleRef, spec]);
+  }, [gl, scene, camera, handleRef, spec, world, built]);
 
+  const shadowR = Math.max(12, world.extent * 1.1);
   return (
     <>
       {spec.lights.map((l, i) => {
@@ -273,20 +322,21 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
                 key={i}
                 color={l.color}
                 intensity={l.intensity * 2}
-                position={l.position}
                 castShadow
-                shadow-mapSize={[2048, 2048]}
-                shadow-camera-left={-12}
-                shadow-camera-right={12}
-                shadow-camera-top={12}
-                shadow-camera-bottom={-12}
+                shadow-mapSize={[4096, 4096]}
+                shadow-camera-left={-shadowR}
+                shadow-camera-right={shadowR}
+                shadow-camera-top={shadowR}
+                shadow-camera-bottom={-shadowR}
+                shadow-camera-far={shadowR * 6}
+                position={sunPos(l.position, shadowR)}
                 shadow-bias={-0.0005}
               />
             );
         }
       })}
       <group ref={root} />
-      <gridHelper args={[40, 40, '#3a3d45', '#2a2c33']} position={[0, -0.002, 0]} />
+      {!world.hasTerrain && <gridHelper args={[40, 40, '#3a3d45', '#2a2c33']} position={[0, -0.002, 0]} />}
       <OrbitControls
         ref={controls}
         makeDefault

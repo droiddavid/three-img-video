@@ -3,6 +3,8 @@ export type Vec3 = [number, number, number];
 export type ObjectKind =
   | 'floor' | 'wall' | 'window' | 'door' | 'ceiling'
   | 'sofa' | 'chair' | 'table' | 'bed' | 'shelf' | 'cabinet' | 'lamp' | 'plant' | 'rug' | 'picture' | 'tv'
+  | 'terrain' | 'water' | 'rock' | 'tree' | 'bush' | 'forest' | 'path'
+  | 'castle' | 'keep' | 'tower' | 'castle_wall' | 'gatehouse' | 'house'
   | 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'plane';
 
 /** position = centre of the object's bottom face (metres, Y up). rotation in degrees. size = [w, h, d]. */
@@ -16,6 +18,13 @@ export interface SceneObject {
   color: string;
   secondary_color?: string | null;
   image_index?: number | null;
+  /** Logical group ("castle", "jungle"); the scene graph is root > group > object > parts. */
+  group?: string | null;
+  /** Id of a terrain: y is then height above its surface. */
+  on?: string | null;
+  count?: number | null;
+  style?: string | null;
+  seed?: number | null;
 }
 
 export interface SceneLight {
@@ -29,6 +38,7 @@ export interface SceneSpec {
   title: string;
   plan: string[];
   background: string;
+  fog?: number;
   camera: { position: Vec3; target: Vec3 };
   lights: SceneLight[];
   objects: SceneObject[];
@@ -40,6 +50,8 @@ export interface SceneRecord {
   instructions: string;
   model: string;
   image_count: number;
+  /** Pass 1 of the image flow: what the model saw in the reference image(s). */
+  image_description?: string;
   elapsed_s: number;
   scene: SceneSpec;
 }

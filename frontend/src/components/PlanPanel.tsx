@@ -39,6 +39,13 @@ export default function PlanPanel({ spec, record, stage, error, onRebuild, onApp
         </p>
       )}
 
+      {record?.image_description && (
+        <details className="image-description">
+          <summary>What I saw in your image</summary>
+          <pre style={{ whiteSpace: 'pre-wrap', fontFamily: 'inherit', fontSize: 13, margin: '6px 0' }}>{record.image_description}</pre>
+        </details>
+      )}
+
       {spec.plan.length > 0 && (
         <>
           <h3>Plan</h3>
@@ -51,7 +58,7 @@ export default function PlanPanel({ spec, record, stage, error, onRebuild, onApp
         {spec.objects.map((o) => (
           <li key={o.id}>
             <span className="swatch" style={{ background: o.color }} />
-            <strong>{o.label || o.id}</strong> <em>{o.kind}</em>
+            <strong>{o.label || o.id}</strong> <em>{o.kind}{o.style ? ` · ${o.style}` : ''}{o.count ? ` × ${o.count}` : ''}{o.group ? ` · ${o.group}` : ''}</em>
             <span className="dims">{o.size.map((n) => n.toFixed(2)).join(' × ')} m</span>
           </li>
         ))}

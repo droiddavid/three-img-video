@@ -11,12 +11,19 @@ class Settings(BaseSettings):
 
     # Ollama (local LLM that designs the scene)
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = "gemma4"
+    ollama_model: str = "gemma4:e4b"  # fits an 8 GB GPU; gemma4:31b (~21 GB) mostly runs on the CPU
     # Replies are streamed, so this is the longest Ollama may go silent (e.g. while loading a big model),
     # not a cap on total generation time. OLLAMA_MAX_MINUTES is the overall safety limit.
     ollama_idle_timeout_s: float = 600.0
     ollama_max_minutes: float = 60.0
     ollama_num_ctx: int = 16384
+    # Thinking models (gemma4, qwen3.5, deepseek) can reason for thousands of tokens before writing the scene.
+    # Off by default: the JSON schema already forces a structured answer.
+    ollama_think: bool = False
+    # Hard cap on reply length so a model that loops can't run for an hour. A big scene is ~4-6k tokens.
+    ollama_num_predict: int = 8192
+    # Asked of the model in the prompt; more objects = proportionally longer generation.
+    ollama_max_objects: int = 60
 
     # ComfyUI (image workflows)
     comfyui_url: str = "http://127.0.0.1:8000"  # ComfyUI Desktop default; the portable/git install uses 8188

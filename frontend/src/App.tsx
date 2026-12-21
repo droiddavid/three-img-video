@@ -54,7 +54,13 @@ export default function App() {
           : p.phase === 'thinking' ? `thinking (${p.thinking_tokens} tokens)`
           : p.phase === 'loading' ? 'loading the model / reading the prompt'
           : 'working';
-        setProgress(`${input.model} · ${t} · ${what}`);
+        const speed = p.tok_per_s ? ` · ${p.tok_per_s} tok/s` : '';
+        const gpu =
+          p.gpu_pct == null ? ''
+          : p.gpu_pct >= 100 ? ' · 100% GPU'
+          : ` · only ${p.gpu_pct}% on GPU, rest on CPU (slow)`;
+        const step = p.step ? `${p.step}: ` : '';
+        setProgress(`${input.model} · ${t} · ${step}${what}${speed}${gpu}`);
       }).catch(() => undefined);
     }, 2000);
     try {

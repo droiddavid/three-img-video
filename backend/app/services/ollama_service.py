@@ -9,12 +9,16 @@ from pydantic import ValidationError
 
 from app.core.config import settings
 from app.models.scene import SceneLight, SceneSpec, ollama_json_schema
-from app.services.scene_prompt import SYSTEM_PROMPT, build_user_message
+from app.services.scene_prompt import DESCRIBE_PROMPT, SYSTEM_PROMPT, build_user_message
 
 log = logging.getLogger(__name__)
 
 
 class OllamaError(RuntimeError):
+    pass
+
+
+class _RetryWithoutThink(Exception):
     pass
 
 
@@ -25,6 +29,7 @@ class OllamaService:
         self.base_url = (base_url or settings.ollama_url).rstrip("/")
         self.model = model or settings.ollama_model
         self._transport = transport  # injectable for tests
+        self.last_image_description = ""
 
     def _client(self, read_timeout: float | None = None) -> httpx.AsyncClient:
         timeout = httpx.Timeout(read_timeout or 30.0, connect=10.0)
@@ -59,25 +64,40 @@ class OllamaService:
         model: str | None = None,
         fmt: dict | str | None = None,
         on_progress: Callable[[dict], None] | None = None,
+        step: str = "",
+        num_predict: int | None = None,
     ) -> str:
         """Streams the reply, so a slow model can take as long as it needs as long as it keeps producing tokens."""
+        name = model or self.model
         body: dict = {
-            "model": model or self.model,
+            "model": name,
             "messages": messages,
             "stream": True,
-            "options": {"temperature": 0.3, "num_ctx": settings.ollama_num_ctx},
+            "think": settings.ollama_think,
+            "options": {
+                "temperature": 0.3,
+                "num_ctx": settings.ollama_num_ctx,
+                "num_predict": num_predict or settings.ollama_num_predict,
+            },
         }
         if fmt is not None:
             body["format"] = fmt
         parts: list[str] = []
-        stats = {"phase": "loading", "tokens": 0, "thinking_tokens": 0, "started": time.time()}
+        stats: dict = {"phase": "loading", "step": step, "tokens": 0, "thinking_tokens": 0, "started": time.time()}
 
         async def run() -> None:
             async with self._client(settings.ollama_idle_timeout_s) as c:
-                async with c.stream("POST", "/api/chat", json=body) as r:
+                r_ctx = c.stream("POST", "/api/chat", json=body)
+                async with r_ctx as r:
                     if r.status_code != 200:
                         text = (await r.aread()).decode(errors="replace")
+                        if "think" in text.lower() and "think" in body:
+                            # Model has no thinking mode; Ollama rejects the flag. Retry without it.
+                            body.pop("think", None)
+                            raise _RetryWithoutThink()
                         raise OllamaError(f"Ollama returned {r.status_code}: {text[:500]}")
+                    first_token_at: float | None = None
+                    blank_run = 0
                     async for line in r.aiter_lines():
                         if not line.strip():
                             continue
@@ -88,29 +108,83 @@ class OllamaService:
                         if msg.get("thinking"):
                             stats["thinking_tokens"] += 1
                             stats["phase"] = "thinking"
-                        if msg.get("content"):
-                            parts.append(msg["content"])
+                        content = msg.get("content") or ""
+                        if content:
+                            parts.append(content)
                             stats["tokens"] += 1
                             stats["phase"] = "writing"
+                            # A known failure with JSON-constrained output: the model emits whitespace forever.
+                            blank_run = blank_run + 1 if not content.strip() else 0
+                            if blank_run > 200:
+                                raise OllamaError(
+                                    f"{name} got stuck writing blank space instead of the scene. "
+                                    "Try again, or pick another model."
+                                )
+                        n = stats["tokens"] + stats["thinking_tokens"]
+                        if n and first_token_at is None:
+                            first_token_at = time.time()
+                            stats["load_s"] = round(first_token_at - stats["started"], 1)
+                            stats["gpu_pct"] = await self._gpu_share(c, name)
+                        if first_token_at and n > 1:
+                            stats["tok_per_s"] = round((n - 1) / max(time.time() - first_token_at, 1e-3), 1)
                         if on_progress:
                             on_progress(stats)
                         if chunk.get("done"):
+                            if chunk.get("done_reason") == "length" and fmt is not None:
+                                raise OllamaError(
+                                    f"{name} hit the {body['options']['num_predict']}-token reply limit before finishing the scene. "
+                                    "Ask for a simpler scene, or raise OLLAMA_NUM_PREDICT in backend\\.env."
+                                )
                             break
 
         try:
-            await asyncio.wait_for(run(), timeout=settings.ollama_max_minutes * 60)
+            try:
+                await asyncio.wait_for(run(), timeout=settings.ollama_max_minutes * 60)
+            except _RetryWithoutThink:
+                await asyncio.wait_for(run(), timeout=settings.ollama_max_minutes * 60)
         except asyncio.TimeoutError as e:
+            speed = f" at {stats['tok_per_s']} tokens/s" if stats.get("tok_per_s") else ""
+            gpu = f", only {stats['gpu_pct']}% of it on the GPU" if stats.get("gpu_pct") is not None and stats["gpu_pct"] < 100 else ""
             raise OllamaError(
-                f"Ollama was still generating after {settings.ollama_max_minutes:.0f} minutes, so I stopped. "
-                "Try a smaller model or raise OLLAMA_MAX_MINUTES in backend\\.env."
+                f"{name} was still generating after {settings.ollama_max_minutes:.0f} minutes{speed}{gpu}, so I stopped. "
+                "Pick a model that fits in your GPU memory, or raise OLLAMA_MAX_MINUTES in backend\\.env."
             ) from e
         except httpx.HTTPError as e:
             raise self._explain(e) from e
         return "".join(parts)
 
+    async def _gpu_share(self, c: httpx.AsyncClient, name: str) -> int | None:
+        """Percent of the loaded model that sits in VRAM (from /api/ps). Below 100 means part runs on the CPU, which is slow."""
+        try:
+            r = await c.get("/api/ps", timeout=5.0)
+            for m in r.json().get("models", []):
+                if m.get("name") == name or m.get("model") == name or m.get("name", "").split(":")[0] == name:
+                    size, vram = m.get("size") or 0, m.get("size_vram") or 0
+                    return round(100 * vram / size) if size else None
+        except Exception:  # progress info only; never fail the request over it
+            pass
+        return None
+
     async def generate(self, prompt: str, model: str | None = None) -> dict:
         text = await self.chat([{"role": "user", "content": prompt}], model=model)
         return {"model": model or self.model, "response": text}
+
+    async def describe_images(
+        self,
+        images_b64: list[str],
+        prompt: str = "",
+        model: str | None = None,
+        on_progress: Callable[[dict], None] | None = None,
+    ) -> str:
+        """Pass 1: a detailed, structured text description of the reference image(s)."""
+        content = DESCRIBE_PROMPT
+        if prompt.strip():
+            content += f"\n\nThe user's request, for context (describe the image, not the request): {prompt.strip()}"
+        text = await self.chat(
+            [{"role": "user", "content": content, "images": images_b64}],
+            model=model, on_progress=on_progress, step="studying your image", num_predict=2048,
+        )
+        return text.strip()
 
     async def design_scene(
         self,
@@ -121,16 +195,27 @@ class OllamaService:
         model: str | None = None,
         on_progress: Callable[[dict], None] | None = None,
     ) -> SceneSpec:
-        """Ask the model for a scene. Retries once, feeding back the parse error."""
+        """Ask the model for a scene. With images, first has it describe them in detail (pass 1), then plans the
+        scene from that description plus the prompt (pass 2). Retries the scene once, feeding back the parse error."""
         images_b64 = images_b64 or []
-        user: dict = {"role": "user", "content": build_user_message(prompt, instructions, len(images_b64), current_scene)}
+        description = ""
+        if images_b64:
+            description = await self.describe_images(images_b64, prompt, model=model, on_progress=on_progress)
+        self.last_image_description = description
+        user: dict = {
+            "role": "user",
+            "content": build_user_message(prompt, instructions, len(images_b64), current_scene, description),
+        }
         if images_b64:
             user["images"] = images_b64
         messages = [{"role": "system", "content": SYSTEM_PROMPT}, user]
 
         last_err = ""
         for attempt in range(2):
-            raw = await self.chat(messages, model=model, fmt=ollama_json_schema(), on_progress=on_progress)
+            raw = await self.chat(
+                messages, model=model, fmt=ollama_json_schema(), on_progress=on_progress,
+                step="planning the scene" if attempt == 0 else "fixing the scene",
+            )
             try:
                 spec = SceneSpec.model_validate(_extract_json(raw))
                 if not spec.objects:
