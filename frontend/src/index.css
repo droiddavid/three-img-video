@@ -1,0 +1,4 @@
+html, body, #root { margin: 0; height: 100%; font-family: system-ui, sans-serif; background: #111; color: #eee; }
+.layout { display: grid; grid-template-columns: 1fr 280px; height: 100%; }
+.panel { padding: 16px; border-left: 1px solid #333; }
+.panel button { margin-top: 8px; width: 100%; padding: 8px; }

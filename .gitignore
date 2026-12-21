@@ -1,0 +1,11 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.venv/
+.env
+storage/*
+!storage/.gitkeep
+.DS_Store
+*.tsbuildinfo
+.pytest_cache/
