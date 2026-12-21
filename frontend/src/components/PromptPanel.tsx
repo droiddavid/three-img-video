@@ -1,0 +1,129 @@
+import { useEffect, useRef, useState } from 'react';
+import type { Status } from '../services/api';
+import type { Stage } from '../types/scene';
+
+export interface PromptInput {
+  prompt: string;
+  instructions: string;
+  model: string;
+  images: File[];
+  refine: boolean;
+}
+
+interface Props {
+  status: Status | null;
+  stage: Stage;
+  hasScene: boolean;
+  images: File[];
+  onImagesChange: (files: File[]) => void;
+  onSubmit: (input: PromptInput) => void;
+}
+
+const EXAMPLE_PROMPT = 'Build a room with three walls leaving one open. Place a sofa in the room and 1 window.';
+
+export default function PromptPanel({ status, stage, hasScene, images, onImagesChange, onSubmit }: Props) {
+  const [prompt, setPrompt] = useState(EXAMPLE_PROMPT);
+  const [instructions, setInstructions] = useState('');
+  const [model, setModel] = useState('');
+  const [refine, setRefine] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [thumbs, setThumbs] = useState<string[]>([]);
+
+  useEffect(() => {
+    const urls = images.map((f) => URL.createObjectURL(f));
+    setThumbs(urls);
+    return () => urls.forEach((u) => URL.revokeObjectURL(u));
+  }, [images]);
+
+  useEffect(() => {
+    if (!model && status?.ollama) {
+      const { models, default_model } = status.ollama;
+      const match = models.find((m) => m === default_model || m.startsWith(default_model + ':'));
+      setModel(match ?? models[0] ?? default_model);
+    }
+  }, [status, model]);
+
+  const addFiles = (list: FileList | null) => {
+    if (!list) return;
+    const picked = Array.from(list).filter((f) => f.type.startsWith('image/'));
+    onImagesChange([...images, ...picked]);
+  };
+
+  const busy = stage === 'conceiving';
+  const models = status?.ollama.models ?? [];
+
+  return (
+    <form
+      className="panel prompt-panel"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!busy && prompt.trim()) onSubmit({ prompt, instructions, model, images, refine: refine && hasScene });
+      }}
+    >
+      <h2>Describe a scene</h2>
+
+      <label>Prompt</label>
+      <textarea rows={5} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={EXAMPLE_PROMPT} />
+
+      <label>Instructions for the AI (optional)</label>
+      <textarea
+        rows={4}
+        value={instructions}
+        onChange={(e) => setInstructions(e.target.value)}
+        placeholder="e.g. Room is 6 x 4 m. Modern style, warm colours. Window on the left wall. Camera low, looking in."
+      />
+
+      <label>Reference images (optional)</label>
+      <div
+        className={`dropzone ${dragging ? 'dragging' : ''}`}
+        onClick={() => fileInput.current?.click()}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          addFiles(e.dataTransfer.files);
+        }}
+      >
+        Drop images here or click to choose
+        <input ref={fileInput} type="file" accept="image/*" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
+      </div>
+      {thumbs.length > 0 && (
+        <div className="thumbs">
+          {thumbs.map((u, i) => (
+            <div key={u} className="thumb">
+              <img src={u} alt={images[i]?.name} />
+              <span className="thumb-index">#{i}</span>
+              <button type="button" title="Remove" onClick={() => onImagesChange(images.filter((_, j) => j !== i))}>×</button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <label>Ollama model</label>
+      {models.length > 0 ? (
+        <select value={model} onChange={(e) => setModel(e.target.value)}>
+          {models.map((m) => (
+            <option key={m} value={m}>{m}</option>
+          ))}
+        </select>
+      ) : (
+        <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="gemma4" />
+      )}
+      {images.length > 0 && <p className="hint">Images need a vision model, such as gemma4 or qwen3.5.</p>}
+
+      <label className="check">
+        <input type="checkbox" checked={refine} disabled={!hasScene} onChange={(e) => setRefine(e.target.checked)} />
+        Change the current scene instead of starting over
+      </label>
+
+      <button type="submit" className="primary" disabled={busy || !prompt.trim()}>
+        {busy ? 'Conceiving…' : refine && hasScene ? 'Update scene' : 'Build scene'}
+      </button>
+    </form>
+  );
+}

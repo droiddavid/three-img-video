@@ -1,10 +1,9 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from app.services.ollama_service import OllamaService
+from app.services.ollama_service import OllamaError, OllamaService
 
 router = APIRouter(prefix="/ollama", tags=["ollama"])
-service = OllamaService()
 
 
 class GenerateRequest(BaseModel):
@@ -12,6 +11,17 @@ class GenerateRequest(BaseModel):
     model: str | None = None
 
 
+@router.get("/models")
+async def models():
+    try:
+        return {"models": await OllamaService().list_models()}
+    except OllamaError as e:
+        raise HTTPException(502, str(e)) from e
+
+
 @router.post("/generate")
 async def generate(req: GenerateRequest):
-    return await service.generate(req.prompt, req.model)
+    try:
+        return await OllamaService().generate(req.prompt, req.model)
+    except OllamaError as e:
+        raise HTTPException(502, str(e)) from e

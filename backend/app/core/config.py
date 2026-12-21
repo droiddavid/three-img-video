@@ -2,18 +2,57 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# backend/app/core/config.py -> project root is three levels up from "app"
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
+    # Ollama (local LLM that designs the scene)
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = "llama3.2"
+    ollama_model: str = "gemma4"
+    ollama_timeout_s: float = 600.0
+    ollama_num_ctx: int = 16384
+
+    # ComfyUI (image workflows)
     comfyui_url: str = "http://127.0.0.1:8188"
+    comfyui_timeout_s: float = 900.0
+
+    # MiniMax (image -> video). Set MINIMAX_VIDEO_MODEL to the H3 model id once it is on your account.
     minimax_api_key: str = ""
     minimax_base_url: str = "https://api.minimax.io"
+    minimax_video_model: str = "MiniMax-Hailuo-2.3"
+
+    # ffmpeg
     ffmpeg_path: str = "ffmpeg"
-    storage_dir: Path = Path("../storage")
+
+    # Port the API listens on when started with `python run.py`. The Vite proxy (frontend/vite.config.ts) must match.
+    port: int = 8002
+
+    storage_dir: Path = PROJECT_ROOT / "storage"
     cors_origins: list[str] = ["http://localhost:5173"]
+
+    @property
+    def images_dir(self) -> Path:
+        return self._sub("images")
+
+    @property
+    def videos_dir(self) -> Path:
+        return self._sub("videos")
+
+    @property
+    def frames_dir(self) -> Path:
+        return self._sub("frames")
+
+    @property
+    def scenes_dir(self) -> Path:
+        return self._sub("scenes")
+
+    def _sub(self, name: str) -> Path:
+        p = Path(self.storage_dir).resolve() / name
+        p.mkdir(parents=True, exist_ok=True)
+        return p
 
 
 settings = Settings()

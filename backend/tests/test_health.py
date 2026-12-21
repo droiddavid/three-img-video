@@ -11,6 +11,9 @@ def test_health():
     assert r.json() == {"status": "ok"}
 
 
-def test_stub_routes():
-    assert client.post("/api/ollama/generate", json={"prompt": "hi"}).json()["stub"] is True
-    assert client.post("/api/ffmpeg/stitch", json={"frame_dir": "x"}).json()["stub"] is True
+def test_status_reports_offline_services():
+    r = client.get("/api/status")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ollama"]["online"] is False
+    assert "available" in body["ffmpeg"]
