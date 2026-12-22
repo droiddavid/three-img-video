@@ -3,7 +3,9 @@
 1. Ollama names the things in the photo (labels for the detector), then is unloaded to free the GPU.
 2. The worker (ComfyUI's Python) measures the photo with MoGe-2, cuts out each object with Grounding DINO + SAM 2,
    finds floor/walls/ceiling and writes one textured mesh per object (see app/workers/photo3d_worker.py).
-3. Optional "full 3D": each object's cut-out goes through Hunyuan3D-2 in ComfyUI, and the worker fits the
+3. ComfyUI paints the objects out of the photo (inpainting), which becomes the texture of the floor, walls and
+   ceiling, so there are no holes behind furniture. Without ComfyUI the worker's quick OpenCV fill is kept.
+4. Optional "full 3D": each object's cut-out goes through Hunyuan3D-2 in ComfyUI, and the worker fits the
    resulting model to the measured points and colours it from the photo.
 """
 from __future__ import annotations
@@ -21,7 +23,8 @@ from pathlib import Path
 from app.core import jobs
 from app.core.config import settings
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
-from app.services.comfyui_workflows import hunyuan3d_workflow
+from app.services.comfyui_workflows import hunyuan3d_workflow, inpaint_workflow
+from app.services.model_family import model_family
 
 WORKER = Path(__file__).resolve().parents[1] / "workers" / "photo3d_worker.py"
 
@@ -138,3 +141,65 @@ async def full3d_object(comfy: ComfyUIService, work: Path, obj_id: str, checkpoi
         raise Photo3DError("Hunyuan3D gave no mesh")
     raw = files[0].rename(work / "work" / f"{obj_id}_raw.glb")
     return await run_worker(["fit", "--work", str(work), "--id", obj_id, "--raw", str(raw)], job, on_event)
+
+
+_NOT_FOR_INPAINT = ("pose", "hunyuan", "svd", "video", "refiner", "turbo", "lightning", "wan", "ltx")
+
+
+async def inpaint_checkpoint(comfy: ComfyUIService) -> str | None:
+    """An inpainting checkpoint if there is one, else an SDXL one, else any SD 1.5 one."""
+    names = [c for c in await comfy.combo("CheckpointLoaderSimple", "ckpt_name")
+             if not any(x in c.lower() for x in _NOT_FOR_INPAINT)]
+    for want in (lambda c: "inpaint" in c.lower(), lambda c: model_family(c) == "sdxl", lambda c: model_family(c) == "sd15"):
+        hit = next((c for c in names if want(c)), None)
+        if hit:
+            return hit
+    return None
+
+
+def room_prompt(prompt: str) -> tuple[str, str]:
+    scene = prompt.strip()[:200] or "a room"
+    pos = (f"{scene}, empty, nothing in front of the floor and walls, bare floor, bare walls, continuous surfaces, "
+           "photorealistic, natural light, same lighting and materials")
+    neg = "furniture, sofa, chair, table, lamp, person, people, animal, object, clutter, text, watermark, blurry, distorted"
+    return pos, neg
+
+
+async def inpaint_room(comfy: ComfyUIService, work: Path, prompt: str, original: Path) -> str | None:
+    """Replace mesh/room.jpg with ComfyUI's painting of the room without its objects. Returns the checkpoint used."""
+    from PIL import Image, ImageFilter
+
+    img_p, mask_p = work / "work" / "image.png", work / "work" / "inpaint_mask.png"
+    if not (img_p.is_file() and mask_p.is_file()):
+        return None
+    ckpt = await inpaint_checkpoint(comfy)
+    if not ckpt:
+        return None
+    image = Image.open(img_p).convert("RGB")
+    mask = Image.open(mask_p).convert("L").resize(image.size)
+    if not mask.getbbox():
+        return None
+    rgba = image.convert("RGBA")
+    rgba.putalpha(mask.point(lambda v: 255 - v))  # transparent = paint here
+    src = work / "work" / "inpaint_in.png"
+    rgba.save(src)
+    name = await comfy.upload_image(src)
+    pos, neg = room_prompt(prompt)
+    pid = await comfy.queue_prompt(inpaint_workflow(name, ckpt, pos, neg))
+    try:
+        hist = await comfy.wait_for(pid)
+    except asyncio.CancelledError:
+        await comfy.interrupt()
+        raise
+    files = [f for f in await comfy.download_outputs(hist, work / "work") if f.suffix.lower() in (".png", ".jpg", ".webp")]
+    if not files:
+        raise Photo3DError("ComfyUI gave no image")
+    filled = Image.open(files[0]).convert("RGB")
+    # full-resolution photo where it is visible, the painting where the objects were
+    full = Image.open(original).convert("RGB")
+    cs = min(1.0, 4096 / max(full.size))
+    size = (max(1, round(full.size[0] * cs)), max(1, round(full.size[1] * cs)))
+    base = full.resize(size, Image.LANCZOS) if cs < 1 else full
+    m = mask.resize(size, Image.BILINEAR).filter(ImageFilter.GaussianBlur(max(1, size[0] / 600)))
+    Image.composite(filled.resize(size, Image.LANCZOS), base, m).save(work / "mesh" / "room.jpg", quality=90)
+    return ckpt

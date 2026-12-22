@@ -229,3 +229,23 @@ def hunyuan3d_workflow(image_name: str, checkpoint: str, seed: int = 0, steps: i
         "9": {"class_type": "VoxelToMesh", "inputs": {"voxel": ["8", 0], "algorithm": "surface net", "threshold": 0.6}},
         "10": {"class_type": "SaveGLB", "inputs": {"mesh": ["9", 0], "filename_prefix": "three_img_video/mesh"}},
     }
+
+
+def inpaint_workflow(image_name: str, checkpoint: str, prompt: str, negative: str, seed: int | None = None,
+                     steps: int = 25, cfg: float = 6.0, grow_mask_by: int = 8) -> dict:
+    """Paint over the transparent part of image_name (ComfyUI's LoadImage turns transparency into the mask).
+    Works with an ordinary checkpoint; a dedicated inpainting checkpoint is better if you have one."""
+    seed = random.randint(0, 2**48) if seed is None else seed
+    return {
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": checkpoint}},
+        "2": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["1", 1]}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": negative, "clip": ["1", 1]}},
+        "5": {"class_type": "VAEEncodeForInpaint", "inputs": {
+            "pixels": ["2", 0], "vae": ["1", 2], "mask": ["2", 1], "grow_mask_by": grow_mask_by}},
+        "6": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "seed": seed, "steps": steps, "cfg": cfg, "sampler_name": "dpmpp_2m",
+            "scheduler": "karras", "positive": ["3", 0], "negative": ["4", 0], "latent_image": ["5", 0], "denoise": 1.0}},
+        "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
+        "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": "three_img_video/room_inpaint"}},
+    }

@@ -3,6 +3,8 @@ import base64
 import json
 import time
 
+import httpx
+
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 from app.core import jobs
@@ -102,6 +104,18 @@ async def photo_to_3d(
             "--segmenter", settings.photo3d_segmenter, "--max-side", str(settings.photo3d_max_side),
             "--mesh-side", str(settings.photo3d_mesh_side),
         ], job, on_scene)
+
+        # paint the objects out of the photo for the floor/wall/ceiling texture (keeps the quick fill if this fails)
+        if (await comfy.status())["online"]:
+            prog("painting the room behind the furniture (ComfyUI)", 5 + (65 if full3d else 90) - 4)
+            try:
+                if not await p3d.inpaint_room(comfy, work, prompt, src):
+                    notes.append("No checkpoint for painting the room behind the furniture; used a quick fill.")
+            except (p3d.Photo3DError, ComfyUIError, httpx.HTTPError, OSError) as e:
+                notes.append(f"Painting the room behind the furniture failed ({e}); used a quick fill.")
+            await comfy.free_memory()
+        else:
+            notes.append("ComfyUI is not running, so the floor and walls behind furniture use a quick fill.")
 
         upgraded: list[dict] = []
         if full3d:

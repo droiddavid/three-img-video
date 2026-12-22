@@ -10,7 +10,9 @@ Commands (each prints progress lines "@@{json}" on stdout and ends with "@@{"don
          1. MoGe-2 measures the photo: a 3D point for every pixel (metres) and the camera's field of view.
          2. Grounding DINO finds the named things, SAM 2 cuts out each one exactly.
          3. The floor, walls and ceiling are found as flat planes; the scene is turned upright (Y up, floor at 0).
-         4. Every object, and the room itself, becomes a mesh textured with its piece of the photo.
+         4. Every object becomes a mesh textured with its piece of the photo (outline = alpha channel).
+         5. The objects are painted out of the photo; floor, walls and ceiling become flat sheets on their
+            planes, trimmed where they meet, with holes where the photo looks through (windows, doorways).
   fit    --work DIR --id OBJECT --raw GLB  places a generated full 3D model (Hunyuan3D) where the photo shows
                                           the object, at the measured size, and colours it from the photo.
 
@@ -341,6 +343,7 @@ def find_structure(points: np.ndarray, valid: np.ndarray, labels: np.ndarray, rn
     if ce is not None and ce[2].sum() >= 0.04 * len(p):
         out["ceiling"] = (ce[0], ce[1])
         rest = rest[~ce[2]]
+    wall_pts: list[np.ndarray] = []
     for _ in range(4):
         w = ransac_plane(rest, wall_ok, 250, thresh, rng)
         if w is None or w[2].sum() < 0.04 * len(p):
@@ -349,7 +352,20 @@ def find_structure(points: np.ndarray, valid: np.ndarray, labels: np.ndarray, rn
         if d < 0:  # normal points towards the camera side
             n, d = -n, -d
         out["walls"].append((n, d))
+        wall_pts.append(rest[w[2]])
         rest = rest[~w[2]]
+    # A flat surface seen through a window or doorway (a garden wall, a building across the street) is not one of
+    # this room's walls: most of it lies behind another wall.
+    keep = []
+    for i, (n, d) in enumerate(out["walls"]):
+        q = wall_pts[i]
+        behind = np.zeros(len(q), bool)
+        for j, (n2, d2) in enumerate(out["walls"]):
+            if j != i:
+                behind |= q @ n2 + d2 < -max(0.1, 2 * thresh)
+        if not len(q) or behind.mean() < 0.5:
+            keep.append((n, d))
+    out["walls"] = keep
     out["up"] = up
     return out
 
@@ -383,16 +399,81 @@ def write_mesh(path: Path, pos: np.ndarray, idx: np.ndarray, uv: np.ndarray | No
     return {"vertices": int(len(pos)), "indices": int(idx.size), "uv": uv is not None, "color": col is not None}
 
 
-def grid_faces(lab_g: np.ndarray, ok_g: np.ndarray, dep_g: np.ndarray, tol: float):
-    """Two triangles per grid cell whose 4 corners are valid, share one label and have no depth jump."""
-    a, b = lab_g[:-1, :-1], lab_g[:-1, 1:]
-    c, d = lab_g[1:, :-1], lab_g[1:, 1:]
-    same = (a == b) & (a == c) & (a == d)
-    valid = ok_g[:-1, :-1] & ok_g[:-1, 1:] & ok_g[1:, :-1] & ok_g[1:, 1:]
-    ds = np.stack([dep_g[:-1, :-1], dep_g[:-1, 1:], dep_g[1:, :-1], dep_g[1:, 1:]])
+def box_sum(a: np.ndarray, r: int) -> np.ndarray:
+    """Sum over a (2r+1) x (2r+1) window around every cell (zero outside)."""
+    from scipy.ndimage import uniform_filter
+
+    n = 2 * r + 1
+    return uniform_filter(a.astype(np.float64), size=n, mode="constant") * (n * n)
+
+
+def depth_edges(z: np.ndarray, tol: float, lab: np.ndarray) -> np.ndarray:
+    """Cells at a break in the surface (or with no depth). On any flat surface 1/depth changes linearly across the
+    picture, even one seen at a low angle, so a kink in 1/depth means two surfaces meet or a point is "flying"
+    between them (MoGe blends depths across outlines; those points become streaks when you look from the side).
+    Only judged inside one label: where an object meets what is behind it the outline already separates them."""
     with np.errstate(invalid="ignore", divide="ignore"):
-        smooth = ds.max(0) / np.maximum(ds.min(0), 1e-6) < 1 + tol
-    return same & valid & smooth, a
+        inv = 1.0 / z
+        edge = ~np.isfinite(inv)
+        for a, b, c, la, lb, lc, mid in (
+                (inv[:, :-2], inv[:, 1:-1], inv[:, 2:], lab[:, :-2], lab[:, 1:-1], lab[:, 2:], np.s_[:, 1:-1]),
+                (inv[:-2], inv[1:-1], inv[2:], lab[:-2], lab[1:-1], lab[2:], np.s_[1:-1])):
+            kink = np.abs(a - 2 * b + c) / np.abs(b) > tol
+            edge[mid] |= kink & np.isfinite(a) & np.isfinite(c) & (la == lb) & (lb == lc)
+    return edge
+
+
+def item_mesh(lab: np.ndarray, good: np.ndarray, z: np.ndarray, ray: np.ndarray, tol: float, min_facing: float):
+    """Grid cells for one object. Cells touching the object at all are kept, so the outline can come from the
+    texture's alpha (smooth) instead of the grid (stair steps). Corners that are off the object or on a depth edge
+    take the depth of the object's nearby good pixels, so nothing is stretched back to whatever is behind it.
+    Returns (cell mask, depth per grid vertex, object's own vertices) or None."""
+    core = lab & good
+    if core.sum() < 3:
+        return None
+    cnt = box_sum(core, 2)
+    zs = box_sum(np.where(core, z, 0.0), 2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        zv = np.where(core, z, np.where(cnt > 0.5, zs / np.maximum(cnt, 1e-9), np.nan))
+    touch = lab[:-1, :-1] | lab[:-1, 1:] | lab[1:, :-1] | lab[1:, 1:]
+    c4 = np.stack([zv[:-1, :-1], zv[:-1, 1:], zv[1:, :-1], zv[1:, 1:]])
+    fin = np.isfinite(c4).all(0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        smooth = np.max(c4, 0) / np.min(c4, 0) < 1 + tol
+        p = ray * zv[..., None]
+        e1 = p[1:, :-1] - p[:-1, :-1]
+        e2 = p[:-1, 1:] - p[:-1, :-1]
+        nrm = np.cross(e1, e2)
+        vd = p[:-1, :-1]
+        facing = np.abs((nrm * vd).sum(-1)) / (np.linalg.norm(nrm, axis=-1) * np.linalg.norm(vd, axis=-1) + 1e-12)
+    sel = touch & fin & smooth & (facing > min_facing)  # a face seen almost edge-on is a streak, not a surface
+    if sel.sum() < 2:
+        return None
+    return sel, np.nan_to_num(zv, nan=1.0), lab
+
+
+def save_rgba(orig: np.ndarray, pix: np.ndarray, box: tuple, side: int, path: Path) -> None:
+    """The photo crop with the object's outline as a smooth alpha channel (mask scaled up to full resolution)."""
+    from PIL import ImageFilter
+
+    x0, y0, x1, y1 = box
+    h0, w0 = orig.shape[:2]
+    mh, mw = pix.shape
+    sx, sy = mw / w0, mh / h0
+    # the mask's matching piece, scaled up with smoothing
+    mx0, my0 = int(x0 * sx), int(y0 * sy)
+    mx1, my1 = min(mw, int(math.ceil(x1 * sx)) + 1), min(mh, int(math.ceil(y1 * sy)) + 1)
+    m = Image.fromarray((pix[my0:my1, mx0:mx1] * 255).astype(np.uint8))
+    big = m.resize((max(1, round((mx1 - mx0) / sx)), max(1, round((my1 - my0) / sy))), Image.BILINEAR)
+    big = big.filter(ImageFilter.GaussianBlur(max(0.5, 0.5 / sx)))
+    ox, oy = round(x0 - mx0 / sx), round(y0 - my0 / sy)
+    alpha = big.crop((ox, oy, ox + (x1 - x0), oy + (y1 - y0)))
+    rgba = Image.fromarray(orig[y0:y1, x0:x1]).convert("RGBA")
+    rgba.putalpha(alpha)
+    cs = min(1.0, side / max(rgba.size))
+    if cs < 1:
+        rgba = rgba.resize((max(1, round(rgba.size[0] * cs)), max(1, round(rgba.size[1] * cs))), Image.LANCZOS)
+    rgba.save(path)
 
 
 def build_scene(args) -> dict:
@@ -469,6 +550,9 @@ def build_scene(args) -> dict:
         dist = np.stack([np.abs(pf @ n + d) for _, n, d in planes], axis=1)
         best = dist.argmin(1)
         near = dist[np.arange(len(pf)), best] < st["thresh"] * 2.5
+        # only inside the room: a garden seen through a window can cross the walls' and floor's extended planes
+        for _, n, d in planes:
+            near &= pf @ n + d > -st["thresh"] * 2.5
         lm = label_map[free]
         lm[near] = n_obj + 1 + best[near]
         label_map[free] = lm
@@ -478,58 +562,63 @@ def build_scene(args) -> dict:
     label_map[valid & (label_map == 0)] = bg_id
     all_items = objects + structure + [{"id": "background", "label": "background"}]
 
-    # --- meshes
+    # --- meshes: objects and whatever else the photo shows (outside, clutter). Floor, walls and ceiling are flat
+    # sheets made further down.
     step("building the meshes", 55)
+    cx, cy = float(k[0, 2]), float(k[1, 2])
     s = max(1, round(max(w, h) / args.mesh_side))
     gi = np.arange(0, h, s)
     gj = np.arange(0, w, s)
     lab_g = label_map[np.ix_(gi, gj)]
     ok_g = valid[np.ix_(gi, gj)]
-    dep_g = np.where(ok_g, depth[np.ix_(gi, gj)], 0.0)
-    pos_g = world[np.ix_(gi, gj)]
-    cell_ok, cell_lab = grid_faces(lab_g, ok_g, dep_g, args.depth_tol * s)
+    z_g = np.where(ok_g, depth[np.ix_(gi, gj)], np.nan)
     gh, gw = lab_g.shape
+    ray_g = np.empty((gh, gw, 3))
+    ray_g[..., 0] = (((gj + 0.5) / w - cx) / fx)[None, :]
+    ray_g[..., 1] = (((gi + 0.5) / h - cy) / fy)[:, None]
+    ray_g[..., 2] = 1.0
+    tol = args.depth_tol * s
+    edge = depth_edges(z_g, 1.5 * tol, lab_g)
     vid = np.arange(gh * gw).reshape(gh, gw)
     q00, q01, q10, q11 = vid[:-1, :-1], vid[:-1, 1:], vid[1:, :-1], vid[1:, 1:]
     u_all = ((gj + 0.5) / w)[None, :].repeat(gh, 0).ravel()
     v_all = ((gi + 0.5) / h)[:, None].repeat(gw, 1).ravel()
-    pos_all = pos_g.reshape(-1, 3)
     orig_np = np.asarray(original)
 
     result_objects: list[dict] = []
-    for li, item in enumerate(all_items, start=1):
-        sel = cell_ok & (cell_lab == li)
-        if sel.sum() < 2:
+    mesh_items = [(li, it) for li, it in enumerate(all_items, start=1) if it["label"] not in STRUCTURE or it["id"] == "background"]
+    for li, item in mesh_items:
+        made = item_mesh(lab_g == li, ok_g & ~edge, z_g, ray_g, tol, args.min_facing)
+        if made is None:
             continue
+        sel, zv, own = made
         tri = np.concatenate([
             np.stack([q00[sel], q10[sel], q01[sel]], 1),
             np.stack([q01[sel], q10[sel], q11[sel]], 1),
         ])
         used, inv = np.unique(tri.ravel(), return_inverse=True)
         idx = inv.reshape(-1, 3).astype(np.uint32)
-        p = pos_all[used]
-        lo, hi = p.min(0), p.max(0)
+        p = (ray_g.reshape(-1, 3)[used] * zv.ravel()[used, None]) @ rot.T + off
+        own_p = p[own.ravel()[used]]
+        ref = own_p if len(own_p) >= 3 else p  # size from the object's own pixels, not the padding round its edge
+        lo, hi = ref.min(0), ref.max(0)
         origin = np.array([(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2])
         u, v = u_all[used], v_all[used]
-        # texture: this object's piece of the full-resolution photo
+        # texture: this object's piece of the full-resolution photo; its exact outline is the alpha channel
         x0, x1 = max(0, int(u.min() * w0) - 2), min(w0, int(math.ceil(u.max() * w0)) + 2)
         y0, y1 = max(0, int(v.min() * h0) - 2), min(h0, int(math.ceil(v.max() * h0)) + 2)
-        crop = Image.fromarray(orig_np[y0:y1, x0:x1])
-        cs = min(1.0, args.texture_side / max(crop.size))
-        if cs < 1:
-            crop = crop.resize((max(1, round(crop.size[0] * cs)), max(1, round(crop.size[1] * cs))), Image.LANCZOS)
+        pix = label_map == li
         name = item["id"]
-        crop.save(out_dir / "mesh" / f"{name}.jpg", quality=90)
+        save_rgba(orig_np, pix, (x0, y0, x1, y1), args.texture_side, out_dir / "mesh" / f"{name}.png")
         uv = np.stack([(u * w0 - x0) / max(1, x1 - x0), 1.0 - (v * h0 - y0) / max(1, y1 - y0)], 1)
         info = write_mesh(out_dir / "mesh" / f"{name}.bin", p - origin, idx, uv=uv)
-        pix = label_map == li
+        info["alpha"] = True
         colour = np.median(np.asarray(image)[pix], axis=0) if pix.any() else np.array([128, 128, 128])
-        kind_group = "room" if item["label"] in STRUCTURE else "objects"
         result_objects.append({
-            "id": name, "label": item["label"], "group": kind_group, "kind": "mesh",
-            "position": origin.round(4).tolist(), "rotation": [0, 0, 0], "size": (hi - lo).round(4).tolist(),
-            "color": "#%02x%02x%02x" % tuple(int(c) for c in colour),
-            "mesh_url": f"mesh/{name}.bin", "texture_url": f"mesh/{name}.jpg", "mesh_info": info,
+            "id": name, "label": item["label"], "group": "room" if item["label"] in STRUCTURE else "objects",
+            "kind": "mesh", "position": origin.round(4).tolist(), "rotation": [0, 0, 0],
+            "size": (hi - lo).round(4).tolist(), "color": "#%02x%02x%02x" % tuple(int(c) for c in colour),
+            "mesh_url": f"mesh/{name}.bin", "texture_url": f"mesh/{name}.png", "mesh_info": info,
             "pixels": int(pix.sum()),
         })
         if item["label"] not in STRUCTURE:
@@ -539,8 +628,14 @@ def build_scene(args) -> dict:
                 wp = wp[rng.choice(len(wp), 20000, replace=False)]
             np.save(out_dir / "work" / f"{name}_points.npy", wp.astype(np.float32))
             save_cutout(original, pix, out_dir / "work" / f"{name}_cutout.png")
-    step("filling in the room behind the objects", 80)
-    result_objects += backfill(structure, world, valid, label_map, n_obj, np.asarray(image), rot, out_dir)
+
+    # --- the room: the photo with the objects painted out, on flat floor/wall/ceiling sheets
+    step("painting the room behind the objects", 75)
+    hide = (label_map >= 1) & (label_map <= n_obj)
+    room_texture(original, np.asarray(image), hide, out_dir)
+    step("building floor, walls and ceiling", 85)
+    result_objects += room_sheets(structure, world, valid, depth, label_map, n_obj, rot, off, cam_h,
+                                  (fx, fy, cx, cy), np.asarray(image), out_dir)
 
     cam_pos = np.array([0.0, cam_h, 0.0])
     fwd_w = rot @ np.array([0.0, 0.0, 1.0])
@@ -578,45 +673,162 @@ def save_cutout(original: Image.Image, mask: np.ndarray, path: Path) -> None:
     canvas.resize((518, 518), Image.LANCZOS).save(path)
 
 
-def backfill(structure: list[dict], world: np.ndarray, valid: np.ndarray, label_map: np.ndarray, n_obj: int, image: np.ndarray,
-             rot: np.ndarray, out_dir: Path) -> list[dict]:
-    """A solid sheet behind every floor/wall/ceiling, in its average colour, so there are no holes behind objects
-    when you orbit, and actors have real surfaces to stand on and bump into."""
+def room_texture(original: Image.Image, image: np.ndarray, hide: np.ndarray, out_dir: Path) -> None:
+    """mesh/room.jpg: the photo with the objects painted out, so the floor and walls behind furniture are not holes.
+    This quick fill (OpenCV) is replaced by a better one from ComfyUI when it is running (see the backend).
+    Also saves work/inpaint_mask.png (white = painted out)."""
+    from PIL import ImageFilter
+
+    h, w = hide.shape
+    grow = max(2, round(max(w, h) / 150))
+    mask = Image.fromarray((hide * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(2 * grow + 1))
+    mask.save(out_dir / "work" / "inpaint_mask.png")
+    m = np.asarray(mask) > 127
+    try:
+        import cv2
+
+        filled = cv2.inpaint(np.ascontiguousarray(image), m.astype(np.uint8), 7, cv2.INPAINT_TELEA)
+    except Exception:  # no OpenCV: blurred surroundings
+        filled = image.copy()
+        if (~m).any():
+            filled[m] = np.median(image[~m], axis=0).astype(np.uint8)
+        filled = np.asarray(Image.fromarray(filled).filter(ImageFilter.GaussianBlur(grow * 3)))
+    composite_room(original, Image.fromarray(filled), mask, out_dir / "mesh" / "room.jpg")
+
+
+def composite_room(original: Image.Image, filled: Image.Image, mask: Image.Image, path: Path, side: int = 4096) -> None:
+    """Full-resolution photo where it is visible, the painted-out version where objects were."""
+    from PIL import ImageFilter
+
+    w0, h0 = original.size
+    cs = min(1.0, side / max(w0, h0))
+    size = (max(1, round(w0 * cs)), max(1, round(h0 * cs)))
+    base = original.convert("RGB").resize(size, Image.LANCZOS) if cs < 1 else original.convert("RGB")
+    m = mask.convert("L").resize(size, Image.BILINEAR).filter(ImageFilter.GaussianBlur(max(1, size[0] / 600)))
+    Image.composite(filled.convert("RGB").resize(size, Image.LANCZOS), base, m).save(path, quality=90)
+
+
+def room_sheets(structure: list[dict], world: np.ndarray, valid: np.ndarray, depth: np.ndarray, label_map: np.ndarray,
+                n_obj: int, rot: np.ndarray, off: np.ndarray, cam_h: float, intr: tuple, image: np.ndarray,
+                out_dir: Path) -> list[dict]:
+    """Floor, walls and ceiling as flat sheets exactly on their measured planes, trimmed where they meet, textured
+    by projecting mesh/room.jpg (the photo with objects painted out) onto them. Where the photo looks through a
+    sheet (a window, a doorway, an opening), the sheet gets a hole so the view stays visible."""
+    fx, fy, cx, cy = intr
+    h, w = depth.shape
+    up = np.array([0.0, 1.0, 0.0])
+    planes = [(s, rot @ s["normal_cam"], float(s["d"])) for s in structure]  # side(P) > 0 on the camera's side
+
+    def side(P, n, d):
+        return (P - off) @ n + d
+
+    # how far the room reaches: measured objects and room surfaces that are on the inside of every plane
+    inside = valid & (label_map >= 1) & (label_map <= n_obj + len(structure))
+    P = world[inside]
+    for _, n, d in planes:
+        P = P[side(P, n, d) > -0.1]
+    if len(P) < 50:
+        P = world[valid]
+    lo = np.minimum(np.percentile(P, 1, axis=0), [0.0, 0.0, 0.0]) - [0.3, 0, 0.3]
+    hi = np.maximum(np.percentile(P, 99, axis=0), [0.0, 0.0, 0.0]) + [0.3, 0, 0.3]
+    ceil = next((p for p in planes if p[0]["label"] == "ceiling"), None)
+    top = cam_h - ceil[2] / ceil[1][1] if ceil is not None and ceil[1][1] < -0.5 else max(float(hi[1]), cam_h + 0.6)
+
     res = []
-    for j, s in enumerate(structure):
-        pix = label_map == n_obj + 1 + j
+    for s, n, d in planes:
+        pix = label_map == n_obj + 1 + structure.index(s)
         if pix.sum() < 50:
             continue
-        p = world[pix]
-        n = rot @ s["normal_cam"]
-        colour = np.median(image[pix], axis=0) / 255.0
         if s["label"] in ("floor", "ceiling"):
-            lo, hi = np.percentile(world[valid], [1, 99], axis=0)
-            y = float(np.median(p[:, 1])) + (-0.01 if s["label"] == "floor" else 0.01)
-            corners = np.array([[lo[0], y, lo[2]], [hi[0], y, lo[2]], [hi[0], y, hi[2]], [lo[0], y, hi[2]]])
+            ext = hi - lo
+            step_m = max(0.02, max(ext[0], ext[2]) / 160)
+            xs = np.linspace(lo[0], hi[0], max(2, int(ext[0] / step_m) + 1))
+            zs = np.linspace(lo[2], hi[2], max(2, int(ext[2] / step_m) + 1))
+            X, Z = np.meshgrid(xs, zs)
+            if s["label"] == "floor":
+                Y = np.zeros_like(X)
+            else:
+                Y = cam_h - (d + n[0] * X + n[2] * Z) / (n[1] if abs(n[1]) > 1e-6 else -1.0)
+            G = np.stack([X, Y, Z], -1)
         else:
             nh = np.array([n[0], 0.0, n[2]])
-            nh /= np.linalg.norm(nh) + 1e-9
+            nh /= np.linalg.norm(nh) + 1e-12
             along = np.array([-nh[2], 0.0, nh[0]])
-            a = p @ along
-            behind = float(np.median(p @ nh)) - 0.02  # 2 cm behind the photo surface (away from the room)
-            a0, a1 = np.percentile(a, [0.5, 99.5])
-            y1 = float(np.percentile(p[:, 1], 99.5))
-            base = nh * behind
-            corners = np.array([base + along * a0, base + along * a1, base + along * a1 + [0, y1, 0],
-                                base + along * a0 + [0, y1, 0]])
-            corners[:2, 1] = 0.0
-            corners[2:, 1] = max(y1, 0.5)
-        lo, hi = corners.min(0), corners.max(0)
-        origin = np.array([(lo[0] + hi[0]) / 2, lo[1], (lo[2] + hi[2]) / 2])
-        name = f"{s['id']}_fill"
-        info = write_mesh(out_dir / "mesh" / f"{name}.bin", corners - origin, np.array([0, 1, 2, 0, 2, 3], np.uint32),
-                          col=np.tile(colour, (4, 1)))
-        res.append({"id": name, "label": f"{s['label']} (solid)", "group": "room", "kind": "mesh",
+            corners = np.array([[lo[0], 0, lo[2]], [hi[0], 0, lo[2]], [hi[0], 0, hi[2]], [lo[0], 0, hi[2]]])
+            a = corners @ along
+            a0, a1 = float(a.min()), float(a.max())
+            step_m = max(0.02, max(a1 - a0, top) / 160)
+            A, Yv = np.meshgrid(np.linspace(a0, a1, max(2, int((a1 - a0) / step_m) + 1)),
+                                np.linspace(0.0, top, max(2, int(top / step_m) + 1)))
+            # exactly on the measured plane: n.(P - off) + d = 0 with P = along*a + up*y + nh*c
+            c = (n @ off - d - A * (n @ along) - Yv * (n @ up)) / (n @ nh if abs(n @ nh) > 1e-6 else 1.0)
+            G = along * A[..., None] + up * Yv[..., None] + nh * c[..., None]
+        gh, gw = G.shape[:2]
+        flat = G.reshape(-1, 3)
+        # trim where it meets the other surfaces
+        ok = np.ones(len(flat), bool)
+        for s2, n2, d2 in planes:
+            if s2 is not s:
+                ok &= side(flat, n2, d2) > -0.05
+        # project into the photo: texture coordinates, and openings the photo sees through
+        cam = (flat - off) @ rot
+        Zc = np.maximum(cam[:, 2], 0.05)
+        u = fx * cam[:, 0] / Zc + cx
+        v = fy * cam[:, 1] / Zc + cy
+        seen = (cam[:, 2] > 0.05) & (u >= 0) & (u < 1) & (v >= 0) & (v < 1)
+        pi = np.clip((v * h).astype(int), 0, h - 1)
+        pj = np.clip((u * w).astype(int), 0, w - 1)
+        beyond = seen & (depth[pi, pj] > cam[:, 2] * 1.08 + 0.1)
+        ok &= ~beyond
+        ok = ok.reshape(gh, gw)
+        sel = ok[:-1, :-1] & ok[:-1, 1:] & ok[1:, :-1] & ok[1:, 1:]
+        if sel.sum() < 1:
+            continue
+        vid = np.arange(gh * gw).reshape(gh, gw)
+        q00, q01, q10, q11 = vid[:-1, :-1], vid[:-1, 1:], vid[1:, :-1], vid[1:, 1:]
+        tri = np.concatenate([np.stack([q00[sel], q10[sel], q01[sel]], 1), np.stack([q01[sel], q10[sel], q11[sel]], 1)])
+        used, inv = np.unique(tri.ravel(), return_inverse=True)
+        p = flat[used]
+        uv = np.stack([np.clip(u[used], 0.0005, 0.9995), 1.0 - np.clip(v[used], 0.0005, 0.9995)], 1)
+        plo, phi = p.min(0), p.max(0)
+        origin = np.array([(plo[0] + phi[0]) / 2, plo[1], (plo[2] + phi[2]) / 2])
+        name = s["id"]
+        info = write_mesh(out_dir / "mesh" / f"{name}.bin", p - origin, inv.reshape(-1, 3).astype(np.uint32), uv=uv)
+        colour = np.median(image[pix], axis=0)
+        res.append({"id": name, "label": s["label"], "group": "room", "kind": "mesh",
                     "position": origin.round(4).tolist(), "rotation": [0, 0, 0],
-                    "size": np.maximum(hi - lo, 0.01).round(4).tolist(),
-                    "color": "#%02x%02x%02x" % tuple(int(c * 255) for c in colour),
-                    "mesh_url": f"mesh/{name}.bin", "texture_url": None, "mesh_info": info, "pixels": 0})
+                    "size": np.maximum(phi - plo, 0.01).round(4).tolist(),
+                    "color": "#%02x%02x%02x" % tuple(int(c) for c in colour),
+                    "mesh_url": f"mesh/{name}.bin", "texture_url": "mesh/room.jpg", "mesh_info": info,
+                    "pixels": int(pix.sum()), "openings": int(beyond.sum())})
+
+    # What the photo sees through windows and doorways, as one flat backdrop behind it: from a new angle the part
+    # of the view that furniture hid in the photo shows the painted-out version instead of a black hole.
+    walls = [(n, d) for s, n, d in planes if s["label"] == "wall"]
+    if walls:
+        out_px = valid.copy()
+        behind = np.zeros(int(valid.sum()), bool)
+        Pv = world[valid]
+        for n, d in walls:
+            behind |= side(Pv, n, d) < -0.2
+        out_px[valid] = behind
+        if out_px.sum() > 0.01 * valid.size:
+            zf = float(np.percentile(depth[out_px], 90)) * 1.03
+            uu = np.array([0.0, 1.0, 1.0, 0.0])
+            vv = np.array([1.0, 1.0, 0.0, 0.0])
+            camp = np.stack([(uu - cx) / fx * zf, (vv - cy) / fy * zf, np.full(4, zf)], 1)
+            p = camp @ rot.T + off
+            plo, phi = p.min(0), p.max(0)
+            origin = np.array([(plo[0] + phi[0]) / 2, plo[1], (plo[2] + phi[2]) / 2])
+            info = write_mesh(out_dir / "mesh" / "outside_view.bin", p - origin, np.array([0, 1, 2, 0, 2, 3], np.uint32),
+                              uv=np.stack([uu, 1.0 - vv], 1))
+            colour = np.median(image[out_px], axis=0)
+            res.append({"id": "outside_view", "label": "background", "group": "room", "kind": "mesh",
+                        "position": origin.round(4).tolist(), "rotation": [0, 0, 0],
+                        "size": np.maximum(phi - plo, 0.01).round(4).tolist(),
+                        "color": "#%02x%02x%02x" % tuple(int(c) for c in colour),
+                        "mesh_url": "mesh/outside_view.bin", "texture_url": "mesh/room.jpg", "mesh_info": info,
+                        "pixels": int(out_px.sum())})
     return res
 
 
@@ -739,6 +951,7 @@ def main() -> None:
     ap.add_argument("--texture-side", type=int, default=2048)
     ap.add_argument("--resolution-level", type=int, default=9)
     ap.add_argument("--depth-tol", type=float, default=0.04)
+    ap.add_argument("--min-facing", type=float, default=0.12)
     ap.add_argument("--box-threshold", type=float, default=0.3)
     ap.add_argument("--text-threshold", type=float, default=0.25)
     ap.add_argument("--max-objects", type=int, default=40)

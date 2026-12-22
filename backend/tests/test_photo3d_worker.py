@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "workers"))
 import photo3d_worker as W  # noqa: E402
 
 
-def _room(h=240, w=320, cam_h=1.5, pitch_deg=-10.0):
+def _room(h=240, w=320, cam_h=1.5, pitch_deg=-10.0, win=False):
     fy = 0.5 / math.tan(math.radians(30))
     fx = fy * h / w
     c = np.array([0.0, cam_h, 0.0])
@@ -32,6 +32,11 @@ def _room(h=240, w=320, cam_h=1.5, pitch_deg=-10.0):
         t = (val - c[axis]) / d[..., axis]
         ok = (t > 0) & (t < best)
         best[ok], lab[ok] = t[ok], tag
+    if win:  # a window in the back wall (x -1..1, y 1..2.5) looking out to a garden at z = -15
+        hit = c + d * best[..., None]
+        hole = (lab == 3) & (np.abs(hit[..., 0]) < 1) & (hit[..., 1] > 1) & (hit[..., 1] < 2.5)
+        t = (-15.0 - c[2]) / d[..., 2]
+        best[hole], lab[hole] = t[hole], 7
     lo, hi = np.array([0.0, 0, -3.5]), np.array([1.0, 1.0, -2.5])
     with np.errstate(divide="ignore", invalid="ignore"):
         t1, t2 = (lo - c) / d, (hi - c) / d
@@ -42,30 +47,68 @@ def _room(h=240, w=320, cam_h=1.5, pitch_deg=-10.0):
     pts = np.stack([rel @ r, rel @ dn, rel @ f], -1).astype(np.float32)
     img = np.zeros((h, w, 3), np.uint8)
     for k, col in {1: (150, 110, 70), 2: (240, 240, 235), 3: (220, 210, 190), 4: (200, 200, 180), 5: (200, 200, 180),
-                   9: (180, 30, 30)}.items():
+                   7: (60, 160, 60), 9: (180, 30, 30)}.items():
         img[lab == k] = col
     return pts, lab, img, np.array([[fx, 0, 0.5], [0, fy, 0.5], [0, 0, 1]])
 
 
-def test_scene_and_fit(tmp_path, monkeypatch):
-    pts, lab, img, k = _room()
+def _verts(out, o):
+    n = o["mesh_info"]["vertices"]
+    raw = np.frombuffer((out / o["mesh_url"]).read_bytes()[: n * 12], "<f4").reshape(n, 3)
+    return raw + np.array(o["position"])
+
+
+def _run(tmp_path, monkeypatch, pts, lab, img, k, labels='["box", "wall"]'):
     Image.fromarray(img).save(tmp_path / "in.png")
-    monkeypatch.setattr(W, "measure", lambda image, args, device: {"points": pts, "mask": np.ones(lab.shape, bool), "intrinsics": k})
+    monkeypatch.setattr(W, "measure", lambda image, args, device: {"points": pts, "mask": np.isfinite(pts).all(-1), "intrinsics": k})
     monkeypatch.setattr(W, "device_name", lambda r: "cpu")
     monkeypatch.setattr(W, "detect", lambda image, labels, args, device: [{"label": "box", "box": np.array([0, 0, 9, 9.]), "score": 0.9}])
     monkeypatch.setattr(W, "segment", lambda image, dets, args, device: [lab == 9])
-    a = types.SimpleNamespace(image=str(tmp_path / "in.png"), out=str(tmp_path / "out"), labels='["box", "wall"]', device="cpu",
+    a = types.SimpleNamespace(image=str(tmp_path / "in.png"), out=str(tmp_path / "out"), labels=labels, device="cpu",
                               moge="", detector="", segmenter="", max_side=1024, mesh_side=200, texture_side=512,
-                              resolution_level=9, depth_tol=0.04, box_threshold=.3, text_threshold=.25, max_objects=40,
-                              max_faces=60000)
-    res = W.build_scene(a)
+                              resolution_level=9, depth_tol=0.04, min_facing=0.12, box_threshold=.3, text_threshold=.25,
+                              max_objects=40, max_faces=60000)
+    return W.build_scene(a)
+
+
+def test_window_stays_open(tmp_path, monkeypatch):
+    """A window in the back wall: the photo sees a garden 10 m further; the wall sheet must have a hole there."""
+    pts, lab, img, k = _room(win=True)
+    res = _run(tmp_path, monkeypatch, pts, lab, img, k)
+    walls = [o for o in res["objects"] if o["label"] == "wall"]
+    back = [o for o in walls if o["size"][2] < 0.2]
+    assert back, [o["size"] for o in walls]
+    v = _verts(tmp_path / "out", back[0])
+    inside = (np.abs(v[:, 0]) < 0.8) & (v[:, 1] > 1.2) & (v[:, 1] < 2.3)
+    assert not inside.any()  # the window area is open
+    assert ((np.abs(v[:, 0]) < 0.8) & (v[:, 1] < 0.8)).any()  # the wall below it is there
+    assert back[0]["openings"] > 0
+    # the garden seen through it is one whole piece (none of it mistaken for the walls' extended planes)
+    from PIL import Image as I
+    bg = next(o for o in res["objects"] if o["id"] == "background")
+    alpha = np.asarray(I.open(tmp_path / "out" / bg["texture_url"]))[..., 3]
+    inner = alpha[alpha.shape[0] // 4: -alpha.shape[0] // 4, alpha.shape[1] // 4: -alpha.shape[1] // 4]
+    assert (inner > 128).mean() > 0.97
+    assert any(o["id"] == "outside_view" for o in res["objects"])
+
+
+def test_scene_and_fit(tmp_path, monkeypatch):
+    pts, lab, img, k = _room()
+    res = _run(tmp_path, monkeypatch, pts, lab, img, k)
     assert res["floor_found"] and abs(res["camera_height"] - 1.5) < 0.05
     assert res["labels_asked"] == ["box"]
     objs = {o["id"]: o for o in res["objects"]}
     box = objs["box"]
     assert np.allclose(box["position"][0], 0.5, atol=0.05) and abs(box["position"][1]) < 0.05
     assert np.allclose(box["size"], [1, 1, 1], atol=0.2)  # only the visible faces are measured
-    assert "floor" in objs and "wall_1" in objs and "floor_fill" in objs
+    assert "floor" in objs and "wall_1" in objs
+    assert objs["floor"]["texture_url"] == "mesh/room.jpg" and box["texture_url"] == "mesh/box.png"
+    assert (tmp_path / "out" / "mesh" / "room.jpg").exists()
+    assert Image.open(tmp_path / "out" / "mesh" / "box.png").mode == "RGBA"
+    # floor and walls lie exactly on their planes (flat), and stay inside the room
+    fl = _verts(tmp_path / "out", objs["floor"])
+    assert np.abs(fl[:, 1]).max() < 1e-3
+    assert fl[:, 0].min() > -3.1 and fl[:, 0].max() < 3.1 and fl[:, 2].min() > -5.1
     info = box["mesh_info"]
     size = (tmp_path / "out" / box["mesh_url"]).stat().st_size
     assert size == 4 * (info["vertices"] * 5 + info["indices"])

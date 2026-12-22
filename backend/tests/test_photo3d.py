@@ -94,3 +94,49 @@ def test_mesh_kind_is_not_offered_to_the_language_model():
 
     kinds = ollama_json_schema()["properties"]["objects"]["items"]["properties"]["kind"]["enum"]
     assert "mesh" not in kinds and "chair" in kinds
+
+
+def test_inpaint_room_composites(tmp_path):
+    """ComfyUI's painting replaces only the masked part; the rest of room.jpg stays the full-resolution photo."""
+    import asyncio
+
+    from PIL import Image
+
+    from app.services import photo3d_service as p3d
+
+    work = tmp_path
+    (work / "work").mkdir()
+    (work / "mesh").mkdir()
+    Image.new("RGB", (64, 48), (200, 0, 0)).save(work / "work" / "image.png")
+    mask = Image.new("L", (64, 48), 0)
+    mask.paste(255, (20, 10, 40, 30))
+    mask.save(work / "work" / "inpaint_mask.png")
+    Image.new("RGB", (128, 96), (200, 0, 0)).save(work / "input.png")
+    seen = {}
+
+    class FakeComfy:
+        async def combo(self, node, field):
+            return ["sdpose_wholebody.safetensors", "v1-5-pruned.safetensors", "juggernautXL_v9.safetensors"]
+
+        async def upload_image(self, path):
+            seen["alpha"] = Image.open(path).getchannel("A").getpixel((30, 20))
+            return "x.png"
+
+        async def queue_prompt(self, wf):
+            seen["ckpt"] = wf["1"]["inputs"]["ckpt_name"]
+            return "pid"
+
+        async def wait_for(self, pid):
+            return {}
+
+        async def download_outputs(self, hist, dest):
+            out = dest / "out.png"
+            Image.new("RGB", (64, 48), (0, 0, 200)).save(out)
+            return [out]
+
+    ck = asyncio.run(p3d.inpaint_room(FakeComfy(), work, "a living room", work / "input.png"))
+    assert ck == seen["ckpt"] == "juggernautXL_v9.safetensors"
+    assert seen["alpha"] == 0  # transparent = paint here
+    room = Image.open(work / "mesh" / "room.jpg")
+    assert room.size == (128, 96)
+    assert room.getpixel((60, 40))[2] > 150 and room.getpixel((5, 5))[0] > 150

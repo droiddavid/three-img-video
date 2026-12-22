@@ -415,6 +415,7 @@ function buildMeasuredMesh(o: SceneObject, g: THREE.Group) {
       t.colorSpace = THREE.SRGBColorSpace;
       t.anisotropy = 4;
       material.map = t;
+      if (info.alpha) material.alphaTest = 0.5; // the object's exact outline is the texture's alpha
     } else if (!info.color) {
       material.color.set(o.color);
     }

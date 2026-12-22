@@ -93,8 +93,12 @@ build the scene from the photo itself instead of asking the language model to de
 2. **MoGe-2** (Microsoft; code MIT, model weights CC BY-NC-SA 4.0 = non-commercial) measures the photo: a 3D point in metres for every pixel and the camera's field of view.
 3. **Grounding DINO** finds each named thing and **SAM 2** cuts it out exactly.
 4. The floor, walls and ceiling are found as flat planes; the scene is turned upright (floor at y = 0).
-   Every object, and the room, becomes a mesh textured with its piece of the photo. Solid sheets are added
-   behind floor/walls/ceiling so there are no holes and actors have real surfaces.
+   Every object becomes a mesh textured with its piece of the photo; its exact outline is the texture's alpha,
+   and points blended across outlines (which turn into streaks from the side) are dropped.
+   ComfyUI then paints the objects out of the photo (inpainting with one of your checkpoints; a quick OpenCV fill
+   if ComfyUI is off). Floor, walls and ceiling are flat sheets exactly on their planes, trimmed where they meet,
+   textured with that painted photo, with holes wherever the photo looks through them (windows, doorways). What
+   is seen outside gets a backdrop, so turning the camera shows no black holes behind furniture.
 5. Optional **Full 3D objects**: each object's cut-out goes through **Hunyuan3D-2** in ComfyUI, is fitted to
    the measured points and coloured from the photo, so it can be seen from all sides.
 

@@ -36,7 +36,7 @@ export interface SceneObject {
   /** kind "mesh" (measured from a photo): binary mesh file, photo crop texture, and what the file holds. */
   mesh_url?: string | null;
   texture_url?: string | null;
-  mesh_info?: { vertices: number; indices: number; uv: boolean; color: boolean } | null;
+  mesh_info?: { vertices: number; indices: number; uv: boolean; color: boolean; alpha?: boolean } | null;
 }
 
 export interface SceneLight {
