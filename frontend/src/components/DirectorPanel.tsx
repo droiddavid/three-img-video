@@ -36,6 +36,7 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
   const [captions, setCaptions] = useState<{ actor: string; t0: number; t1: number; text: string }[]>([]);
   const [guide, setGuide] = useState<'depth' | 'pose'>('depth');
   const [sceneCam, setSceneCam] = useState(true);
+  const [frame, setFrame] = useState(true);
   const [recording, setRecording] = useState<{ id: string; videos: Record<string, string>; frames: number } | null>(null);
   const [videoPrompt, setVideoPrompt] = useState('');
   const [strength, setStrength] = useState(1.0);
@@ -74,7 +75,7 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
   const use = async (s: Script, save = true) => {
     setScript(s);
     setVideoPrompt(s.video_prompt ?? '');
-    const plan = await stage.load(s, spec.objects);
+    const plan = await stage.load(s, spec.objects, spec.camera);
     setWarnings([...(s.notes ?? []), ...plan.warnings]);
     setCaptions(plan.captions);
     setTime(0);
@@ -172,7 +173,7 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
       };
       const kinds: RecordKind[] = ['beauty', 'depth', 'pose'];
       await handle.recordStage({
-        stage, width: w, height: h, fps, frames, sceneCamera: sceneCam, kinds,
+        stage, width: w, height: h, fps, frames, sceneCamera: sceneCam, frameActors: frame, kinds,
         cancelled: () => r.stop,
         onFrame: async (kind, i, blob) => {
           pending[kind].push(blob);
@@ -266,6 +267,9 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
             {script.actors.map((a) => (
               <li key={a.id}><b>{a.name || a.id}</b> <span className="muted">({a.id})</span> {a.description}</li>
             ))}
+            {(script.props ?? []).map((p) => (
+              <li key={p.id}><b>{p.label || p.id}</b> <span className="muted">(prop{p.held_by ? `, carried by ${actorName(p.held_by)}` : p.on ? `, on ${p.on}` : ''})</span></li>
+            ))}
           </ul>
           <ol className="actions">
             {script.actions.map((a, i) => (
@@ -314,6 +318,9 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
           <div className="row">
             <label className="check" style={{ marginTop: 0 }}>
               <input type="checkbox" checked={sceneCam} onChange={(e) => setSceneCam(e.target.checked)} /> from the scene's camera (the photo's view)
+            </label>
+            <label className="check" style={{ marginTop: 0 }} title="Zooms in from the same spot so the people fill more of the picture (better faces in the video)">
+              <input type="checkbox" checked={frame} onChange={(e) => setFrame(e.target.checked)} /> frame the actors
             </label>
           </div>
           <button disabled={!!busy || !duration} onClick={recordIt}>

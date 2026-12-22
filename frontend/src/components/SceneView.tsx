@@ -17,6 +17,8 @@ export interface RecordOptions {
   frames: number;
   /** true: the scene's own camera (the photo's viewpoint); false: the view as it is now. */
   sceneCamera: boolean;
+  /** Zoom in from the same camera spot so the actors fill the picture. */
+  frameActors?: boolean;
   kinds: RecordKind[];
   onFrame: (kind: RecordKind, index: number, jpeg: Blob) => Promise<void>;
   cancelled?: () => boolean;
@@ -498,6 +500,28 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
           cam.aspect = o.width / o.height;
           cam.updateProjectionMatrix();
           cam.updateMatrixWorld();
+          if (o.frameActors) {
+            // same spot, narrower lens: everything the actors do (whole clip) fills about 3/4 of the picture height
+            const ab = o.stage.actionBounds();
+            if (!ab.isEmpty()) {
+              const centre = ab.getCenter(new THREE.Vector3());
+              cam.lookAt(centre);
+              cam.updateMatrixWorld();
+              const inv = cam.matrixWorldInverse;
+              let ty = 0, tx = 0;
+              for (const x of [ab.min.x, ab.max.x]) for (const y of [ab.min.y, ab.max.y]) for (const z of [ab.min.z, ab.max.z]) {
+                const v = new THREE.Vector3(x, y, z).applyMatrix4(inv);
+                const d = Math.max(0.1, -v.z);
+                ty = Math.max(ty, Math.abs(v.y) / d);
+                tx = Math.max(tx, Math.abs(v.x) / d);
+              }
+              const need = Math.max(ty, tx / cam.aspect) * 1.25;
+              const fov = (2 * Math.atan(need) * 180) / Math.PI;
+              cam.fov = Math.max(18, Math.min(cam.fov, fov));
+              cam.updateProjectionMatrix();
+              cam.updateMatrixWorld();
+            }
+          }
           applyCutaway.current();
           gl.setPixelRatio(1);
           gl.setSize(o.width, o.height, false);

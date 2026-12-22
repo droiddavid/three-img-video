@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { SceneObject } from '../types/scene';
 import { makeMannequin, type Mannequin } from './mannequin';
 import { compile, evaluate, type Plan } from './motion';
+import type { Prop } from './types';
 import { buildNav, type NavGrid } from './nav';
 import type { Script } from './types';
 
@@ -31,13 +32,14 @@ export class Stage {
     scene.add(this.group);
   }
 
-  async load(script: Script, objects: SceneObject[]) {
+  async load(script: Script, objects: SceneObject[], camera?: { position: number[]; target: number[] } | null) {
     this.restoreObjects();
     this.nav = await buildNav(objects);
     const heights = new Map(objects.map((o) => [o.id, { y: o.position[1], h: o.size[1] }]));
-    this.plan = compile(script, this.nav, heights);
     this.group.clear();
     this.actors.clear();
+    this.plan = compile(script, this.nav, heights, { camera, surfaceAt: (x, z, maxY) => this.surfaceAt(x, z, maxY) });
+    for (const p of script.props ?? []) if (!this.nav.footprints.has(p.id)) this.group.add(makeProp(p));
     script.actors.forEach((a, i) => {
       const m = makeMannequin(a.height ?? 1.72, TINTS[i % TINTS.length]);
       m.root.name = `actor:${a.id}`;
@@ -79,6 +81,32 @@ export class Stage {
     }
     this.placeHeld(t);
     this.onTime?.(t);
+  }
+
+  /** Top of the real geometry under (x, z), looking down from maxY (the actors and props don't count). */
+  surfaceAt(x: number, z: number, maxY: number): number | null {
+    if (!this.scene) return null;
+    const ray = new THREE.Raycaster(new THREE.Vector3(x, maxY, z), new THREE.Vector3(0, -1, 0), 0, maxY + 0.01);
+    const targets: THREE.Object3D[] = [];
+    this.scene.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh && o.visible && !isUnder(o, this.group)) targets.push(o);
+    });
+    this.scene.updateMatrixWorld(true);
+    const hit = ray.intersectObjects(targets, false).find((h) => !h.face || h.face.normal.clone().transformDirection(h.object.matrixWorld).y > 0.5);
+    return hit ? hit.point.y : null;
+  }
+
+  /** The space the actors use over the whole scene (for framing the recording). */
+  actionBounds(): THREE.Box3 {
+    const box = new THREE.Box3();
+    if (!this.plan) return box;
+    const t0 = this.time;
+    for (let t = 0; t <= this.plan.duration; t += 0.25) {
+      this.setTime(t);
+      for (const m of this.actors.values()) box.expandByObject(m.root);
+    }
+    this.setTime(t0);
+    return box;
   }
 
   /** OpenPose body points of every actor (world space). */
@@ -135,6 +163,36 @@ export class Stage {
 }
 
 const DOWN = new THREE.Vector3(0, -1, 0);
+
+function isUnder(o: THREE.Object3D, root: THREE.Object3D) {
+  for (let p: THREE.Object3D | null = o; p; p = p.parent) if (p === root) return true;
+  return false;
+}
+
+/** A prop the script adds: a simple rounded block of its size and colour (the video model paints the real thing). */
+function makeProp(p: Prop): THREE.Object3D {
+  const [w, h, d] = p.size ?? [0.3, 0.25, 0.12];
+  const g = new THREE.Group();
+  g.name = p.id;
+  g.userData = { prop: p.id, label: p.label || p.id };
+  const r = Math.min(w, h, d) * 0.2;
+  const shape = new THREE.Shape();
+  shape.moveTo(-w / 2 + r, 0);
+  shape.lineTo(w / 2 - r, 0);
+  shape.quadraticCurveTo(w / 2, 0, w / 2, r);
+  shape.lineTo(w / 2, h - r);
+  shape.quadraticCurveTo(w / 2, h, w / 2 - r, h);
+  shape.lineTo(-w / 2 + r, h);
+  shape.quadraticCurveTo(-w / 2, h, -w / 2, h - r);
+  shape.lineTo(-w / 2, r);
+  shape.quadraticCurveTo(-w / 2, 0, -w / 2 + r, 0);
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: d, bevelEnabled: false, curveSegments: 4 });
+  geo.translate(0, 0, -d / 2);
+  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: p.color || '#8a7a6a', roughness: 0.7 }));
+  mesh.castShadow = true;
+  g.add(mesh);
+  return g;
+}
 
 /** Point an arm at a world target (w = how far along the move), bending the elbow if the target is close. */
 function aimArm(m: Mannequin, side: 'L' | 'R', target: THREE.Vector3, w: number) {

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { Pose } from './mannequin';
 import type { Action, ActionType, Script } from './types';
-import type { NavGrid } from './nav';
+import type { Footprint, NavGrid } from './nav';
 
 /** Turns a script into exact timed movements (deterministic: any time t can be evaluated, so playback,
  * scrubbing and frame-by-frame recording all agree). Everything is resolved against the current stage:
@@ -13,7 +13,16 @@ const DEFAULT_DUR: Partial<Record<ActionType, number>> = {
   turn_to: 0.9, look_at: 1.0, wait: 1.0, sit: 1.5, stand_up: 1.2, pick_up: 1.8, put_down: 1.6, give: 2.0,
   reach: 1.4, point: 1.6, wave: 2.2, talk: 2.5, nod: 1.2, shake_head: 1.2, handshake: 2.4, hug: 2.8, clap: 2.0, bow: 1.8,
 };
-const NEEDS_CLOSE: Partial<Record<ActionType, number>> = { pick_up: 0.75, put_down: 0.75, reach: 0.9, give: 0.9, handshake: 0.9, hug: 0.7 };
+const NEEDS_CLOSE: Partial<Record<ActionType, number>> = { pick_up: 0.75, put_down: 0.75, reach: 0.9, give: 0.8, handshake: 0.85, hug: 0.36 };
+/** The script's durations are hints; nothing gets shorter than this share of its natural length. */
+const MIN_SHARE = 0.75;
+const SEAT_W = 0.62; // room one sitting person takes along a seat
+
+export interface StageInfo {
+  camera?: { position: number[]; target: number[] } | null;
+  /** Height of the highest surface at (x, z) below maxY, from the real scene geometry (null = nothing). */
+  surfaceAt?: (x: number, z: number, maxY: number) => number | null;
+}
 
 export interface Seg {
   t0: number;
@@ -56,6 +65,7 @@ interface State {
   t: number;
   sit: number; // -1 standing, else seat height
   holding: string | null;
+  seat: { id: string; slot: number; front: [number, number] } | null;
 }
 
 const yawTo = (from: [number, number], to: [number, number], fallback: number) => {
@@ -84,7 +94,7 @@ export function along(p: { pts: [number, number][]; cum: number[]; len: number }
   return { x: a[0] + (b[0] - a[0]) * k, z: a[1] + (b[1] - a[1]) * k, yaw: Math.atan2(b[0] - a[0], b[1] - a[1]) };
 }
 
-export function compile(script: Script, nav: NavGrid, objectHeights: Map<string, { y: number; h: number }>): Plan {
+export function compile(script: Script, nav: NavGrid, objectHeights: Map<string, { y: number; h: number }>, info: StageInfo = {}): Plan {
   const warnings: string[] = [];
   const tracks = new Map<string, Seg[]>();
   const heights = new Map<string, number>();
@@ -93,14 +103,123 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
   const captions: Plan['captions'] = [];
   const holder = new Map<string, string | null>(); // object -> actor
 
-  const fp = (id: string) => nav.footprints.get(id);
+  const props = new Map((script.props ?? []).filter((p) => !nav.footprints.has(p.id)).map((p) => [p.id, p]));
+  /** Where each prop is during compiling: on a support object / the floor, or in someone's hand. */
+  const propAt = new Map<string, { x: number; z: number; y: number; on: string | null }>();
+  const propFp = new Map<string, Footprint>();
+  const fp = (id: string) => nav.footprints.get(id) ?? propFp.get(id);
+  const surface = (x: number, z: number, maxY: number, fallback: number) => {
+    const y = info.surfaceAt?.(x, z, maxY);
+    return y == null || !Number.isFinite(y) ? fallback : y;
+  };
+  // camera frame on the floor: forward and right
+  const cam = info.camera;
+  let camF: [number, number] = [0, -1], camR: [number, number] = [1, 0], camP: [number, number] = [0, 5];
+  if (cam?.position && cam?.target) {
+    const fx = cam.target[0] - cam.position[0], fz = cam.target[2] - cam.position[2];
+    const n = Math.hypot(fx, fz);
+    if (n > 1e-6) {
+      camF = [fx / n, fz / n];
+      camR = [-camF[1], camF[0]];
+      camP = [cam.position[0], cam.position[2]];
+    }
+  }
   const objTop = (id: string) => {
+    const pa = propAt.get(id);
+    if (pa) return pa.y + (props.get(id)?.size?.[1] ?? 0.2);
     const o = objectHeights.get(id);
     return o ? o.y + o.h : 0.8;
   };
   const objMid = (id: string) => {
+    const pa = propAt.get(id);
+    if (pa) return pa.y + (props.get(id)?.size?.[1] ?? 0.2) * 0.5;
     const o = objectHeights.get(id);
     return o ? o.y + o.h * 0.6 : 0.9;
+  };
+
+  // ---- seats: any object low enough to sit on; people sit on its open long side, facing out, side by side
+  const taken = new Map<string, Set<number>>();
+  const seatOf = (id: string, near: [number, number], h: number) => {
+    const f = fp(id);
+    if (!f) return null;
+    const c = Math.cos(f.a), sn = Math.sin(f.a);
+    const toWorld = (lx: number, lz: number): [number, number] => [f.cx + lx * c + lz * sn, f.cz - lx * sn + lz * c];
+    const longX = f.hx >= f.hz;
+    const half = longX ? f.hx : f.hz, depth = longX ? f.hz : f.hx;
+    // the two candidate fronts; pick the one with room to stand in front (then: facing the camera, then: the person)
+    const fronts = [1, -1].map((sgn) => {
+      const n = longX ? toWorld(0, sgn) : toWorld(sgn, 0);
+      const nv: [number, number] = [n[0] - f.cx, n[1] - f.cz];
+      let room = 0;
+      for (const u of [-0.6, 0, 0.6]) {
+        const l = u * half;
+        const p = longX ? toWorld(l, sgn * (depth + 0.45)) : toWorld(sgn * (depth + 0.45), l);
+        if (nav.isFree(p[0], p[1])) room++;
+      }
+      const toCam = nv[0] * (camP[0] - f.cx) + nv[1] * (camP[1] - f.cz);
+      const toMe = nv[0] * (near[0] - f.cx) + nv[1] * (near[1] - f.cz);
+      return { sgn, nv, score: room * 10 + Math.sign(toCam) * 2 + Math.sign(toMe) };
+    });
+    const front = fronts[0].score >= fronts[1].score ? fronts[0] : fronts[1];
+    const slots = Math.max(1, Math.floor((2 * half) / SEAT_W));
+    const used = taken.get(id) ?? new Set<number>();
+    let best = -1, bd = Infinity;
+    for (let j = 0; j < slots; j++) {
+      if (used.has(j)) continue;
+      const l = (j - (slots - 1) / 2) * SEAT_W;
+      const p = longX ? toWorld(l, 0) : toWorld(0, l);
+      const d = Math.hypot(p[0] - near[0], p[1] - near[1]);
+      if (d < bd) {
+        bd = d;
+        best = j;
+      }
+    }
+    if (best < 0) best = 0; // full: squeeze onto the first place
+    const l = (best - (slots - 1) / 2) * SEAT_W;
+    const inset = Math.max(0, depth - Math.min(0.26, depth * 0.55)); // hips this far out from the centre line
+    const sgn = front.sgn;
+    const seatPt = longX ? toWorld(l, sgn * inset) : toWorld(sgn * inset, l);
+    const frontPt = longX ? toWorld(l, sgn * (depth + 0.4)) : toWorld(sgn * (depth + 0.4), l);
+    const top = objTop(id);
+    let y = surface(seatPt[0], seatPt[1], Math.min(top + 0.02, 0.8 * h), Math.min(top, 0.46 * (h / 1.72)));
+    if (y < 0.2 || y > 0.75 * (h / 1.72) * 0.9) y = Math.min(Math.max(0.3, Math.min(top, 0.46)), 0.6);
+    return { id, slot: best, seat: seatPt, front: nav.nearestFree(frontPt[0], frontPt[1]), yaw: Math.atan2(front.nv[0], front.nv[1]), y };
+  };
+  const canSit = (id: string | null | undefined) => {
+    if (!id || !fp(id) || props.has(id)) return false;
+    const o = objectHeights.get(id);
+    return !!o && o.y < 0.6 && o.y + o.h > 0.25;
+  };
+  const occupy = (st: State, seat: NonNullable<ReturnType<typeof seatOf>>) => {
+    if (!taken.has(seat.id)) taken.set(seat.id, new Set());
+    taken.get(seat.id)!.add(seat.slot);
+    st.seat = { id: seat.id, slot: seat.slot, front: seat.front };
+  };
+
+  /** The walkable spot at the given edge of the stage, as the camera sees it. */
+  const edgeSpot = (edge: string, i: number): [number, number] => {
+    let mx = 0, mz = 0, n = 0;
+    for (let k = 0; k < nav.nz; k++) for (let j = 0; j < nav.nx; j++) if (nav.free[nav.idx(j, k)]) {
+      const [x, z] = nav.centre(j, k);
+      mx += x; mz += z; n++;
+    }
+    if (!n) return [0, 0];
+    mx /= n; mz /= n;
+    const dir: [number, number] = edge === 'left' ? [-camR[0], -camR[1]] : edge === 'right' ? camR
+      : edge === 'back' ? camF : [-camF[0], -camF[1]];
+    const across: [number, number] = edge === 'left' || edge === 'right' ? camF : camR;
+    let best: [number, number] = [mx, mz], bs = -Infinity;
+    for (let k = 0; k < nav.nz; k++) for (let j = 0; j < nav.nx; j++) if (nav.free[nav.idx(j, k)]) {
+      const [x, z] = nav.centre(j, k);
+      const dx = x - mx, dz = z - mz;
+      const off = dx * across[0] + dz * across[1] - (i % 2 ? 0.5 : -0.5) * Math.floor((i + 1) / 2) * 0.7;
+      const sc = dx * dir[0] + dz * dir[1] - 0.35 * Math.abs(off);
+      if (sc > bs) {
+        bs = sc;
+        best = [x, z];
+      }
+    }
+    return best;
   };
 
   // starting places
@@ -108,20 +227,70 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     const h = a.height ?? 1.72;
     heights.set(a.id, h);
     let p: [number, number] = a.start ? [a.start[0], a.start[1]] : [i * 0.8, 0];
-    if (a.start_near && fp(a.start_near)) p = nav.approach(fp(a.start_near)!, p, 0.5);
-    else if (a.start_near && states.has(a.start_near)) {
-      const o = states.get(a.start_near)!.pos;
-      p = [o[0] + 0.9, o[1]];
+    let yaw = Math.PI - ((a.facing ?? 0) * Math.PI) / 180; // facing in degrees, 0 = towards -z
+    const st: State = { pos: p, yaw, t: 0, sit: -1, holding: null, seat: null };
+    if (a.start_pose === 'sitting' && canSit(a.start_near)) {
+      const seat = seatOf(a.start_near!, p, h)!;
+      st.pos = seat.seat;
+      st.yaw = seat.yaw;
+      st.sit = seat.y;
+      occupy(st, seat);
+    } else {
+      if (a.enters_from) {
+        p = edgeSpot(a.enters_from, i);
+        // face into the stage
+        let mx = 0, mz = 0, n = 0;
+        for (let k = 0; k < nav.nz; k += 2) for (let j = 0; j < nav.nx; j += 2) if (nav.free[nav.idx(j, k)]) {
+          const c = nav.centre(j, k);
+          mx += c[0]; mz += c[1]; n++;
+        }
+        if (n) yaw = yawTo(p, [mx / n, mz / n], yaw);
+      } else if (a.start_near && fp(a.start_near)) p = nav.approach(fp(a.start_near)!, p, 0.5);
+      else if (a.start_near && states.has(a.start_near)) {
+        const o = states.get(a.start_near)!.pos;
+        p = [o[0] + 0.9, o[1]];
+      }
+      st.pos = nav.nearestFree(p[0], p[1]);
+      st.yaw = yaw;
+      if (a.start_pose === 'sitting') st.sit = 0.45 * (h / 1.72);
     }
-    p = nav.nearestFree(p[0], p[1]);
-    // a facing in degrees, 0 = towards -z
-    const yaw = Math.PI - ((a.facing ?? 0) * Math.PI) / 180;
-    states.set(a.id, { pos: p, yaw, t: 0, sit: -1, holding: null });
+    states.set(a.id, st);
     tracks.set(a.id, []);
   });
 
+  // props: in a hand, on an object, or on the floor
+  for (const pr of props.values()) {
+    const size = pr.size ?? [0.3, 0.25, 0.12];
+    const holderSt = pr.held_by ? states.get(pr.held_by) : undefined;
+    if (holderSt && !holderSt.holding) {
+      holderSt.holding = pr.id;
+      holds.push({ t: 0, object: pr.id, holder: pr.held_by! });
+      propAt.set(pr.id, { x: holderSt.pos[0], z: holderSt.pos[1], y: 0.8, on: null });
+    } else {
+      let x = 0, z = 0, y = 0, on: string | null = null;
+      const f = pr.on ? nav.footprints.get(pr.on) : undefined;
+      if (f) {
+        // spread several props on one surface
+        const n = [...propAt.values()].filter((q) => q.on === pr.on).length;
+        x = f.cx + (n % 3 - 1) * Math.min(0.25, f.hx * 0.5);
+        z = f.cz;
+        on = pr.on!;
+        y = surface(x, z, objTop(pr.on!) + 0.05, objTop(pr.on!));
+      } else {
+        const at = pr.at ?? [camP[0] + camF[0] * 3, camP[1] + camF[1] * 3];
+        [x, z] = nav.nearestFree(at[0], at[1]);
+      }
+      propAt.set(pr.id, { x, z, y, on });
+      holds.push({ t: 0, object: pr.id, holder: null, place: new THREE.Vector3(x, y, z) });
+    }
+    propFp.set(pr.id, { id: pr.id, cx: propAt.get(pr.id)!.x, cz: propAt.get(pr.id)!.z, hx: size[0] / 2, hz: size[2] / 2, a: 0, top: 0 });
+  }
+  /** What to walk up to for a target: the thing a prop rests on, else the target itself. */
+  const reachTarget = (id: string) => propAt.get(id)?.on ?? id;
+
   const where = (target: string | null | undefined, at: [number, number] | null | undefined): [number, number] | null => {
     if (target && states.has(target)) return states.get(target)!.pos;
+    if (target && propAt.has(target)) return [propAt.get(target)!.x, propAt.get(target)!.z];
     if (target && fp(target)) return [fp(target)!.cx, fp(target)!.cz];
     if (at) return [at[0], at[1]];
     return null;
@@ -132,6 +301,10 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
       const h = heights.get(target) ?? 1.72;
       const y = type === 'hug' ? 0.72 * h : type === 'handshake' || type === 'give' ? 0.55 * h : 0.9 * h;
       return new THREE.Vector3(s.pos[0], s.sit >= 0 ? s.sit + 0.35 * h : y, s.pos[1]);
+    }
+    if (target && propAt.has(target)) {
+      const pa = propAt.get(target)!;
+      return new THREE.Vector3(pa.x, objMid(target), pa.z);
     }
     if (target && fp(target)) {
       const f = fp(target)!;
@@ -153,10 +326,15 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
   const base = (s: State, t0: number, dur: number, type: Seg['type']): Seg => ({
     t0, t1: t0 + dur, type, from: s.pos, to: s.pos, yaw0: s.yaw, yaw1: s.yaw, sit0: s.sit, sit1: s.sit,
   });
-  const standUp = (actor: string, s: State) => {
+  const standUp = (actor: string, s: State, dur = DEFAULT_DUR.stand_up!) => {
     if (s.sit < 0) return;
-    const seg = base(s, s.t, DEFAULT_DUR.stand_up!, 'stand_up');
+    const seg = base(s, s.t, dur, 'stand_up');
     seg.sit1 = -1;
+    if (s.seat) {
+      seg.to = s.seat.front;
+      taken.get(s.seat.id)?.delete(s.seat.slot);
+      s.seat = null;
+    }
     push(actor, seg);
   };
   const walk = (actor: string, s: State, goal: [number, number], faceTo: [number, number] | null, run = false) => {
@@ -188,9 +366,9 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     const p = where(target, at);
     if (!p) return;
     const far = Math.hypot(p[0] - s.pos[0], p[1] - s.pos[1]);
-    const f = target ? fp(target) : undefined;
+    const f = target ? fp(reachTarget(target)) : undefined;
     const reach = f ? Math.max(0, far - Math.max(f.hx, f.hz)) : far;
-    if (reach <= dist) {
+    if (reach <= dist && !(target && states.has(target) && far > dist + 0.15)) {
       if (s.sit < 0) turn(actor, s, p);
       return;
     }
@@ -220,7 +398,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
           warnings.push(`${a.actor}: ${a.type} needs a target`);
           break;
         }
-        if (target && fp(target) && !states.has(target)) walk(a.actor, s, nav.approach(fp(target)!, s.pos), p, a.type === 'run_to');
+        if (target && fp(target) && !states.has(target)) walk(a.actor, s, nav.approach(fp(reachTarget(target))!, s.pos), p, a.type === 'run_to');
         else if (target && states.has(target)) goNear(a.actor, s, target, null, 0.85);
         else walk(a.actor, s, nav.nearestFree(p[0], p[1]), null, a.type === 'run_to');
         break;
@@ -231,43 +409,40 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
         break;
       }
       case 'sit': {
-        const seg = base(s, s.t, a.duration ?? DEFAULT_DUR.sit!, 'sit');
-        const f = target ? fp(target) : undefined;
-        const top = target ? objTop(target) : 0;
-        if (f && top > 0.25 && top < 0.8) {
-          // sit on it: move onto the seat from the side the person is on, ending with the back to it
-          const d = Math.hypot(s.pos[0] - f.cx, s.pos[1] - f.cz) || 1;
-          const k = Math.min(0.15, Math.min(f.hx, f.hz) * 0.4);
-          seg.to = [f.cx + ((s.pos[0] - f.cx) / d) * k, f.cz + ((s.pos[1] - f.cz) / d) * k];
-          seg.yaw1 = yawTo([f.cx, f.cz], s.pos, s.yaw);
-          seg.sit1 = top;
-          if (d > Math.max(f.hx, f.hz) + 0.9) {
-            walk(a.actor, s, nav.approach(f, s.pos, 0.3), [f.cx, f.cz]);
-            Object.assign(seg, base(s, s.t, a.duration ?? DEFAULT_DUR.sit!, 'sit'), {
-              to: [f.cx + ((s.pos[0] - f.cx) / (Math.hypot(s.pos[0] - f.cx, s.pos[1] - f.cz) || 1)) * k,
-                f.cz + ((s.pos[1] - f.cz) / (Math.hypot(s.pos[0] - f.cx, s.pos[1] - f.cz) || 1)) * k],
-              yaw1: yawTo([f.cx, f.cz], s.pos, s.yaw), sit1: top,
-            });
-          }
-        } else seg.sit1 = 0.45 * ((heights.get(a.actor) ?? 1.72) / 1.72); // on the spot, as on a stool
-        push(a.actor, seg);
+        const h = heights.get(a.actor) ?? 1.72;
+        const dur = Math.max(DEFAULT_DUR.sit! * MIN_SHARE, a.duration ?? DEFAULT_DUR.sit!);
+        if (s.sit >= 0) break;
+        if (canSit(target)) {
+          const seat = seatOf(target!, s.pos, h)!;
+          if (Math.hypot(s.pos[0] - seat.front[0], s.pos[1] - seat.front[1]) > 0.15) walk(a.actor, s, seat.front, seat.seat);
+          const seg = base(s, s.t, dur, 'sit');
+          seg.to = seat.seat;
+          seg.yaw1 = s.yaw + angDiff(s.yaw, seat.yaw);
+          seg.sit1 = seat.y;
+          occupy(s, seat);
+          push(a.actor, seg);
+        } else {
+          if (target) warnings.push(`${a.actor}: '${target}' is not something to sit on; sitting on the spot`);
+          const seg = base(s, s.t, dur, 'sit');
+          seg.sit1 = 0.45 * (h / 1.72);
+          push(a.actor, seg);
+        }
         break;
       }
       case 'stand_up': {
-        if (s.sit < 0) break;
-        const seg = base(s, s.t, a.duration ?? DEFAULT_DUR.stand_up!, 'stand_up');
-        seg.sit1 = -1;
-        push(a.actor, seg);
+        standUp(a.actor, s, Math.max(DEFAULT_DUR.stand_up! * MIN_SHARE, a.duration ?? DEFAULT_DUR.stand_up!));
         break;
       }
       default: {
         const need = NEEDS_CLOSE[a.type];
+        if (a.type === 'pick_up' && target && s.holding === target) break; // already in hand
         if (need && (target || at)) goNear(a.actor, s, target, at, need);
         else if ((target || at) && s.sit < 0 && !['look_at', 'talk', 'nod', 'shake_head', 'wait', 'clap', 'bow'].includes(a.type)) {
           const p = where(target, at);
           if (p) turn(a.actor, s, p);
         }
-        const dur = a.duration ?? (a.type === 'talk' && a.say ? Math.max(1.5, a.say.split(/\s+/).length * 0.38) : DEFAULT_DUR[a.type] ?? 1.5);
+        const natural = a.type === 'talk' && a.say ? Math.max(1.5, a.say.split(/\s+/).length * 0.38) : DEFAULT_DUR[a.type] ?? 1.5;
+        const dur = Math.max(natural * MIN_SHARE, a.duration ?? natural);
         const seg = base(s, s.t, dur, a.type);
         seg.aim = aimPoint(target, at, a.type);
         seg.aimActor = target && states.has(target) ? target : undefined;
@@ -279,12 +454,28 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
           holds.push({ t: seg.t0 + dur * 0.55, object: target, holder: a.actor });
           holder.set(target, a.actor);
           s.holding = target;
+          propAt.delete(target);
         } else if (a.type === 'put_down' && s.holding) {
           const obj = s.holding;
-          const p = seg.aim ?? new THREE.Vector3(s.pos[0] + Math.sin(s.yaw) * 0.45, 0, s.pos[1] + Math.cos(s.yaw) * 0.45);
-          holds.push({ t: seg.t0 + dur * 0.55, object: obj, holder: null, place: new THREE.Vector3(p.x, target ? objTop(target) : 0, p.z) });
+          // on the target: the point of its top nearest the person, a little in from the edge; else the floor ahead
+          const f = target && !states.has(target) ? nav.footprints.get(target) : undefined;
+          let px = s.pos[0] + Math.sin(s.yaw) * 0.45, pz = s.pos[1] + Math.cos(s.yaw) * 0.45, py = 0;
+          if (f) {
+            const c = Math.cos(f.a), sn = Math.sin(f.a);
+            const dx = s.pos[0] - f.cx, dz = s.pos[1] - f.cz;
+            const lx = dx * c - dz * sn, lz = dx * sn + dz * c; // world -> local
+            const size = props.get(obj)?.size ?? [0.2, 0.2, 0.2];
+            const ix = Math.max(0, f.hx - Math.max(0.12, size[0] / 2 + 0.05)), iz = Math.max(0, f.hz - Math.max(0.12, size[2] / 2 + 0.05));
+            const qx = Math.max(-ix, Math.min(ix, lx)), qz = Math.max(-iz, Math.min(iz, lz));
+            px = f.cx + qx * c + qz * sn;
+            pz = f.cz - qx * sn + qz * c;
+            py = surface(px, pz, objTop(target!) + 0.05, objTop(target!));
+          }
+          seg.aim = new THREE.Vector3(px, py + 0.08, pz);
+          holds.push({ t: seg.t0 + dur * 0.55, object: obj, holder: null, place: new THREE.Vector3(px, py, pz) });
           holder.set(obj, null);
           s.holding = null;
+          if (props.has(obj)) propAt.set(obj, { x: px, z: pz, y: py, on: f ? target! : null });
         } else if (a.type === 'give' && s.holding && target && states.has(target)) {
           const obj = s.holding;
           holds.push({ t: seg.t0 + dur * 0.6, object: obj, holder: target });
@@ -299,7 +490,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
           const r: Seg = {
             t0: seg.t0, t1: seg.t1, type: 'respond', respondTo: a.type, from: o.pos, to: o.pos,
             yaw0: o.yaw, yaw1: yawTo(o.pos, s.pos, o.yaw), sit0: o.sit, sit1: o.sit, aimActor: a.actor,
-            aim: new THREE.Vector3(s.pos[0], 0.55 * (heights.get(a.actor) ?? 1.72), s.pos[1]),
+            aim: new THREE.Vector3(s.pos[0], (a.type === 'hug' ? 0.7 : 0.55) * (heights.get(a.actor) ?? 1.72), s.pos[1]),
           };
           if (o.t <= seg.t1 - 0.3) {
             if (o.t < seg.t0) push(seg.aimActor, base(o, o.t, seg.t0 - o.t, 'idle'));
@@ -311,6 +502,12 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
   }
   let duration = 0;
   for (const segs of tracks.values()) duration = Math.max(duration, segs.length ? segs[segs.length - 1].t1 : 0);
+  // everyone is on stage from the first frame, also actors with nothing to do
+  for (const [id, segs] of tracks) {
+    const st = states.get(id)!;
+    if (!segs.length) segs.push(base(st, 0, Math.max(1, duration), 'idle'));
+    else if (segs[0].t0 > 0) segs.unshift({ ...segs[0], t0: 0, t1: segs[0].t0, type: 'idle', to: segs[0].from, yaw1: segs[0].yaw0, sit1: segs[0].sit0, path: undefined });
+  }
   holds.sort((x, y) => x.t - y.t);
   return { duration: Math.max(1, duration + 0.5), tracks, heights, holds, captions, warnings };
 }
@@ -377,6 +574,18 @@ function mix(a: Pose, b: Pose, w: number): Pose {
   return out;
 }
 
+/** Hands for a hug: around the other person's back, one a little higher than the other. */
+function hugHands(x: number, z: number, yaw: number, other: THREE.Vector3): [THREE.Vector3, THREE.Vector3] {
+  let dx = other.x - x, dz = other.z - z;
+  const n = Math.hypot(dx, dz) || 1;
+  dx /= n;
+  dz /= n;
+  const rx = -Math.cos(yaw), rz = Math.sin(yaw); // this person's right, in the world
+  const r = new THREE.Vector3(other.x + rx * 0.15 + dx * 0.1, other.y - 0.03, other.z + rz * 0.15 + dz * 0.1);
+  const l = new THREE.Vector3(other.x - rx * 0.15 + dx * 0.1, other.y + 0.05, other.z - rz * 0.15 + dz * 0.1);
+  return [r, l];
+}
+
 export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
   const segs = plan.tracks.get(actor) ?? [];
   const h = plan.heights.get(actor) ?? 1.72;
@@ -414,6 +623,9 @@ export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
     pose = sitPose(smooth(Math.max(0, (k - 0.35) / 0.65)), seg.sit1, h);
     void kk;
   } else if (!after && seg.type === 'stand_up') {
+    const m = smooth(Math.max(0, (k - 0.3) / 0.7));
+    x = seg.from[0] + (seg.to[0] - seg.from[0]) * m;
+    z = seg.from[1] + (seg.to[1] - seg.from[1]) * m;
     pose = sitPose(1 - smooth(k), seg.sit0, h);
     pose.lean = (pose.lean ?? 0) + Math.sin(Math.PI * k) * 0.35;
   } else {
@@ -447,16 +659,18 @@ export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
         break;
       }
       case 'hug': {
-        handR = aim;
-        handL = aim;
+        if (aim) [handR, handL] = hugHands(x, z, yaw, aim);
         handW = e;
+        pose.lean = (pose.lean ?? 0) + 0.1 * e;
         look = aim ? aim.clone().setY(0.92 * h) : null;
         break;
       }
       case 'respond': {
         yaw = seg.yaw0 + angDiff(seg.yaw0, seg.yaw1) * smooth(Math.min(1, (t - seg.t0) / 0.5));
-        handR = aim;
-        handL = seg.respondTo === 'hug' ? aim : null;
+        if (seg.respondTo === 'hug' && aim) {
+          [handR, handL] = hugHands(x, z, yaw, aim);
+          pose.lean = (pose.lean ?? 0) + 0.1 * e;
+        } else handR = aim;
         handW = e;
         look = aim ? aim.clone().setY(0.92 * h) : null;
         break;

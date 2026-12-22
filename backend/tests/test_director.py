@@ -150,3 +150,21 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
     lv = next(n for n in sent["wf"].values() if n["class_type"] == "VHS_LoadVideo")
     assert lv["inputs"]["video"].endswith("_pose.mp4")
     assert "no extra people" in body["prompt"]
+
+
+def test_props_start_states_and_camera_sides():
+    from app.services.director_prompt import _view, where_seen
+
+    s = Script.model_validate({
+        "actors": [{"id": "a", "enters_from": "LEFT", "start_pose": "seated"}, {"id": "b", "enters_from": "", "start_pose": None}],
+        "props": [{"id": "bag", "label": "bag", "size": [0.3, 5], "held_by": "a", "on": "nowhere"},
+                  {"id": "table", "label": "dup"}],
+        "actions": [{"actor": "a", "type": "put_down", "target": "bag"}],
+    }).validated({"table"})
+    assert s.actors[0].enters_from == "left" and s.actors[0].start_pose == "sitting"
+    assert s.actors[1].enters_from is None and s.actors[1].start_pose == "standing"
+    assert [p.id for p in s.props] == ["bag"] and s.props[0].on is None and s.props[0].size == [0.3, 1.2, 0.15]
+    assert s.actions[0].target == "bag"
+    view = _view({"position": [0, 1.6, 5], "target": [0, 1, 0]})
+    assert where_seen(-2, 0, view).startswith("left") and where_seen(2, 0, view).startswith("right")
+    assert where_seen(0, 0, view).startswith("centre")

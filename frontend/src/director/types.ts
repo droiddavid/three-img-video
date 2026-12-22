@@ -15,6 +15,22 @@ export interface Actor {
   start_near?: string | null;
   /** Degrees: 0 = towards -z (away from a camera at +z), 90 = towards +x. */
   facing?: number;
+  /** 'sitting': seated at the start (on start_near, if it is a seat). */
+  start_pose?: 'standing' | 'sitting';
+  /** Walks in from this edge of the stage, as the camera sees it. */
+  enters_from?: 'left' | 'right' | 'back' | 'front' | null;
+}
+
+/** A small thing the scene lacks that the directions need (bag, cup, phone...). */
+export interface Prop {
+  id: string;
+  label?: string;
+  /** width, height, depth in metres */
+  size?: [number, number, number];
+  color?: string;
+  held_by?: string | null;
+  on?: string | null;
+  at?: [number, number] | null;
 }
 
 export interface Action {
@@ -31,6 +47,7 @@ export interface Script {
   title: string;
   actors: Actor[];
   actions: Action[];
+  props?: Prop[];
   video_prompt?: string;
   notes?: string[];
 }
