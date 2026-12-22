@@ -260,7 +260,7 @@ def h3_control_length(frames: int) -> int:
 
 def h3_control_video_workflow(
     *,
-    reference_name: str,
+    reference_names: list[str],
     control_video_name: str,
     prompt: str,
     width: int,
@@ -278,15 +278,15 @@ def h3_control_video_workflow(
     seed: int | None = None,
     fps: float = 24.0,
 ) -> dict:
-    """Local MiniMax H3 'paints over' a rendered animation: the control video (depth or pose, from the three.js
-    stage) fixes where every person is and how they move; the reference image (the scene's photo) gives the look.
+    """Local MiniMax H3 'paints over' a rendered animation: the control video (grey set, depth or pose, from the
+    three.js stage) fixes where every person is and how they move; the reference pictures (character sheets, objects,
+    the place) give the look. reference_names[i] is <Picture i+1> in the prompt (up to 9).
     Nodes: ModelPatchLoader + MiniMaxH3FunControlNetApply (ComfyUI's MiniMax H3 Fun ControlNet Union)."""
     seed = random.randint(0, 2**48) if seed is None else seed
     steps = steps or (4 if turbo_lora else 20)
     length = h3_control_length(length)
     base = ["3", 0] if turbo_lora else ["2", 0]
     wf: dict = {
-        "1": {"class_type": "LoadImage", "inputs": {"image": reference_name}},
         "2": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
         "4": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "minimax", "device": "default"}},
         "5": {"class_type": "VAELoader", "inputs": {"vae_name": video_vae}},
@@ -299,7 +299,7 @@ def h3_control_video_workflow(
             "start_percent": 0.0, "end_percent": end_percent, "control_video": ["21", 0]}},
         "7": {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": {
             "clip": ["4", 0], "vae": ["5", 0], "prompt": prompt, "width": width, "height": height,
-            "length": length, "ref_image_size": "match", "ref_images.ref_image_0": ["1", 0]}},
+            "length": length, "ref_image_size": "match"}},
         "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
         "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
         "10": {"class_type": "BasicScheduler", "inputs": {"model": ["22", 0], "scheduler": "simple", "steps": steps, "denoise": 1.0}},
@@ -311,6 +311,9 @@ def h3_control_video_workflow(
             "images": ["13", 0], "frame_rate": fps, "loop_count": 0, "filename_prefix": "three_img_video/director",
             "format": "video/h264-mp4", "pingpong": False, "save_output": True}},
     }
+    for i, name in enumerate(reference_names[:9]):
+        wf[f"30{i}"] = {"class_type": "LoadImage", "inputs": {"image": name}}
+        wf["7"]["inputs"][f"ref_images.ref_image_{i}"] = [f"30{i}", 0]
     if turbo_lora:
         wf["3"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["2", 0], "lora_name": turbo_lora, "strength_model": 1.0}}
     if audio_vae:

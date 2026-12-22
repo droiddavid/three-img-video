@@ -247,13 +247,19 @@ export const api = {
   directorFinish: (id: string) =>
     http.post<{ id: string; videos: Record<string, string>; frames: number; fps: number }>(`/director/recordings/${id}/finish`, null, { timeout: 10 * 60_000 }).then((r) => r.data),
   directorVideoOptions: () => http.get<DirectorVideoOptions>('/director/video/options', { timeout: 60_000 }).then((r) => r.data),
-  directorVideo: (args: { recordingId: string; reference: Blob; prompt: string; control: 'grey' | 'depth' | 'pose'; strength: number; jobId: string; signal?: AbortSignal }) => {
+  directorVideo: (args: {
+    recordingId: string; refs: { file: Blob; for: string; label: string }[]; prompt: string; control: 'grey' | 'depth' | 'pose';
+    strength: number; endPercent: number; fast: boolean; jobId: string; signal?: AbortSignal;
+  }) => {
     const form = new FormData();
     form.append('recording_id', args.recordingId);
-    form.append('reference', args.reference, 'reference.png');
+    args.refs.forEach((r, i) => form.append('refs', r.file, `ref${i}.${r.file.type.includes('png') ? 'png' : 'jpg'}`));
+    form.append('roles', JSON.stringify(args.refs.map((r) => ({ for: r.for, label: r.label }))));
     form.append('prompt', args.prompt);
     form.append('control', args.control);
     form.append('strength', String(args.strength));
+    form.append('end_percent', String(args.endPercent));
+    form.append('fast', String(args.fast));
     form.append('job_id', args.jobId);
     return http.post<{ url: string; frames: number; width: number; height: number; control: string; prompt: string; elapsed_s: number }>(
       '/director/video', form, { timeout: 6 * 60 * 60_000, signal: args.signal }).then((r) => r.data);

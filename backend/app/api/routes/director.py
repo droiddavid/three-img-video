@@ -168,27 +168,52 @@ async def finish_recording(rec_id: str):
 
 # --------------------------------------------------------------------------------------------- final video
 
-def guide_prompt(scene: str, script: dict, control: str) -> str:
-    """The video prompt in sections, as the guide workflow wants it: who is who in the guide, follow its motion,
-    camera and timing but not its look, then the scene."""
+def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | None = None) -> str:
+    """The video prompt in sections, as the guide workflow wants it: who is who in the guide (and which reference
+    picture shows them), follow its motion, camera and timing but not its look, then the scene.
+    pictures[i] = {"for": actor id | object/prop id | "setting", "label": ...} is <Picture i+1>."""
     actors = script.get("actors") or []
+    pictures = pictures or []
+    pic_of: dict[str, list[int]] = {}
+    for i, r in enumerate(pictures):
+        pic_of.setdefault(str(r.get("for") or ""), []).append(i + 1)
+
+    def tags(key: str) -> str:
+        return " and ".join(f"<Picture {n}>" for n in pic_of.get(key, []))
+
     who = []
     for i, a in enumerate(actors):
         desc = (a.get("description") or "a person").strip().rstrip(".")
         name = a.get("name") or a.get("id") or f"person {i + 1}"
+        seen = tags(str(a.get("id")))
+        looks = (f" {seen} is {name}'s character sheet: copy their face, hair, body and clothes exactly"
+                 if seen else f" {desc}")
         if control == "grey":
-            who.append(f"The {GUIDE_COLOURS[i % len(GUIDE_COLOURS)]} figure in the guide video is {name}: {desc}.")
+            who.append(f"The {GUIDE_COLOURS[i % len(GUIDE_COLOURS)]} figure in the guide video is {name}.{looks}.")
         else:
-            who.append(f"{name}: {desc}.")
+            who.append(f"{name}:{looks}.")
+    actor_ids = {str(a.get("id")) for a in actors}
+    things = []
+    for key, nums in pic_of.items():
+        if key in actor_ids or not key:
+            continue
+        label = next((r.get("label") for r in pictures if str(r.get("for")) == key and r.get("label")), key)
+        t = " and ".join(f"<Picture {n}>" for n in nums)
+        if key == "setting":
+            things.append(f"{t} shows the place: use its look, materials, colours and light for the whole scene.")
+        else:
+            things.append(f"{t} shows the {str(label).replace('_', ' ')}: it must look exactly like that.")
     n = len(actors)
     look = {"grey": "flat grey boxes and coloured mannequins", "depth": "depth map", "pose": "stick-figure pose"}[control]
     parts = [
         " ".join(who),
+        " ".join(things),
         f"Follow the guide video exactly: the same people's paths, poses, timing and the camera move, but not its "
         f"{look} look. Exactly {n} {'person' if n == 1 else 'people'} in the whole video, nobody else."
         if n else "Follow the guide video exactly: the same layout, timing and camera move.",
         scene or "Realistic people acting in the scene.",
-        "Photorealistic, natural skin and clothing, natural light.",
+        "Photorealistic live-action film footage, real people with natural skin and real clothing, real materials, "
+        "natural light. Not 3D, not CGI, not a render, no mannequins, no plain coloured surfaces.",
     ]
     return "\n\n".join(p for p in parts if p)
 
@@ -214,10 +239,13 @@ async def video_options():
 @router.post("/video")
 async def make_video(
     recording_id: str = Form(...),
-    reference: UploadFile = File(...),
+    refs: list[UploadFile] = File(default=[]),
+    roles: str = Form("[]"),
     prompt: str = Form(""),
     control: str = Form("grey"),
-    strength: float = Form(1.0),
+    strength: float = Form(0.8),
+    end_percent: float = Form(0.75),
+    fast: bool = Form(False),
     steps: int = Form(0),
     seed: int = Form(-1),
     job_id: str = Form(""),
@@ -231,9 +259,16 @@ async def make_video(
     guide = d / f"{control}.mp4"
     if not guide.is_file():
         raise HTTPException(400, f"The recording has no {control} pass; record again.")
-    ref_bytes = await reference.read()
-    if not ref_bytes:
-        raise HTTPException(400, "No reference image")
+    # reference pictures: what each one is for (an actor's character sheet, a scene object, a prop, the place)
+    try:
+        role_list = [r if isinstance(r, dict) else {} for r in json.loads(roles or "[]")]
+    except ValueError:
+        role_list = []
+    pictures: list[tuple[bytes, dict]] = []
+    for i, f in enumerate(refs[:9]):
+        data = await f.read()
+        if data:
+            pictures.append((data, role_list[i] if i < len(role_list) else {}))
     job = jobs.clean_id(job_id)
     started = time.perf_counter()
     svc = ComfyUIService()
@@ -248,20 +283,24 @@ async def make_video(
             raise ComfyUIError("MiniMax H3 Fun ControlNet is not fully installed in ComfyUI (missing: "
                                + ", ".join(missing + [n for n, ok in (("MiniMaxH3FunControlNetApply", m["controlnet_node"]),
                                                                       ("VHS_LoadVideo", m["load_video_node"])) if not ok]) + ").")
-        ref = d / ("reference" + (".png" if ref_bytes[:4] == b"\x89PNG" else ".jpg"))
-        ref.write_bytes(ref_bytes)
-        jobs.set_progress(job, started, phase="working", step="sending the guide video and the scene picture", pct=5)
-        ref_name = await svc.upload_image(ref)
+        jobs.set_progress(job, started, phase="working", step="sending the guide video and the reference pictures", pct=5)
+        ref_names = []
+        for i, (data, _) in enumerate(pictures):
+            ref = d / (f"{recording_id}_ref{i}" + (".png" if data[:4] == b"\x89PNG" else ".jpg"))
+            ref.write_bytes(data)
+            ref_names.append(await svc.upload_image(ref))
         guide_copy = d / f"{recording_id}_{control}.mp4"
         guide_copy.write_bytes(guide.read_bytes())
         guide_name = await svc.upload_image(guide_copy)
         w, h = int(meta.get("width") or 864), int(meta.get("height") or 480)
         frames = h3_control_length(int(meta.get("frames") or 124))
-        text = guide_prompt(prompt.strip() or (meta.get("script") or {}).get("video_prompt", ""), meta.get("script") or {}, control)
+        text = guide_prompt(prompt.strip() or (meta.get("script") or {}).get("video_prompt", ""), meta.get("script") or {},
+                            control, [r for _, r in pictures])
         wf = h3_control_video_workflow(
-            reference_name=ref_name, control_video_name=guide_name, prompt=text, width=w, height=h, length=frames,
+            reference_names=ref_names, control_video_name=guide_name, prompt=text, width=w, height=h, length=frames,
             unet=m["unet"], clip=m["clip"], video_vae=m["video_vae"], audio_vae=m.get("audio_vae"),
-            turbo_lora=m.get("turbo_lora"), controlnet_patch=m["controlnet_patch"], strength=strength,
+            turbo_lora=m.get("turbo_lora") if fast else None, controlnet_patch=m["controlnet_patch"], strength=strength,
+            end_percent=max(0.2, min(1.0, end_percent)),
             steps=steps or None, seed=None if seed < 0 else seed, fps=float(meta.get("fps") or 24))
         pid = await svc.queue_prompt(wf)
         jobs.set_progress(job, started, phase="working", step="MiniMax H3 is painting the video (this is slow)", pct=10,

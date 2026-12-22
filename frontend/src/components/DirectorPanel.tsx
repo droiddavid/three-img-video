@@ -46,7 +46,13 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
   const [frame, setFrame] = useState(true);
   const [recording, setRecording] = useState<{ id: string; videos: Record<string, string>; frames: number } | null>(null);
   const [videoPrompt, setVideoPrompt] = useState('');
-  const [strength, setStrength] = useState(1.0);
+  const [strength, setStrength] = useState(0.8);
+  const [guideUntil, setGuideUntil] = useState(0.75);
+  const [fast, setFast] = useState(false);
+  const [usePhoto, setUsePhoto] = useState(true);
+  const [hasPhoto, setHasPhoto] = useState(false);
+  /** Reference pictures: character sheets for actors, pictures of objects / props, or the look of the place. */
+  const [pics, setPics] = useState<{ id: string; file: File; url: string; for: string }[]>([]);
   const [video, setVideo] = useState<{ url: string; elapsed_s: number } | null>(null);
   const running = useRef<{ id: string; abort: AbortController; stop: boolean } | null>(null);
 
@@ -205,13 +211,43 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
     }
   };
 
+  useEffect(() => {
+    void reference().then((b) => setHasPhoto(!!b));
+  }, [reference, spec]);
+  useEffect(() => () => pics.forEach((p) => URL.revokeObjectURL(p.url)), []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** What a picture can be for: each actor, the place, and every scene object / prop. */
+  const targets = useMemo(() => {
+    const t: { value: string; label: string }[] = [];
+    (script?.actors ?? []).forEach((a) => t.push({ value: a.id, label: `${a.name || a.id} (character sheet)` }));
+    t.push({ value: 'setting', label: 'the place (look, light)' });
+    (script?.props ?? []).forEach((p) => t.push({ value: p.id, label: p.label || p.id }));
+    spec.objects
+      .filter((o) => o.kind !== 'floor' && o.kind !== 'wall' && o.kind !== 'ceiling')
+      .forEach((o) => t.push({ value: o.id, label: o.label || o.id }));
+    return t;
+  }, [script, spec]);
+  const labelOf = (v: string) => targets.find((t) => t.value === v)?.label.replace(' (character sheet)', '') ?? v;
+
+  const addPics = (files: FileList | null) => {
+    if (!files) return;
+    setPics((old) => {
+      const next = [...old];
+      for (const f of Array.from(files)) {
+        if (next.length >= 9) break;
+        // default: the next actor without a picture, else the place
+        const free = (script?.actors ?? []).find((a) => !next.some((p) => p.for === a.id));
+        next.push({ id: crypto.randomUUID(), file: f, url: URL.createObjectURL(f), for: free?.id ?? 'setting' });
+      }
+      return next;
+    });
+  };
+
   const makeVideo = async () => {
     if (!recording) return;
-    const ref = (await reference()) ?? (await sceneRef.current?.snapshot()) ?? null;
-    if (!ref) {
-      setError('No reference picture: add the scene\'s image on the left.');
-      return;
-    }
+    const refs = pics.map((p) => ({ file: p.file as Blob, for: p.for, label: labelOf(p.for) }));
+    const photo = usePhoto && !pics.some((p) => p.for === 'setting') ? await reference() : null;
+    if (photo && refs.length < 9) refs.push({ file: photo, for: 'setting', label: 'the place' });
     const r = start();
     setBusy('video');
     const t0 = Date.now();
@@ -221,7 +257,8 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
     });
     try {
       const res = await api.directorVideo({
-        recordingId: recording.id, reference: ref, prompt: videoPrompt, control: guide, strength, jobId: r.id, signal: r.abort.signal,
+        recordingId: recording.id, refs, prompt: videoPrompt, control: guide, strength, endPercent: guideUntil, fast,
+        jobId: r.id, signal: r.abort.signal,
       });
       setVideo({ url: res.url, elapsed_s: res.elapsed_s });
     } catch (e) {
@@ -374,8 +411,42 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
                 <option value="pose">pose (locks the people's movement)</option>
               </select>
             </label>
-            <label>Strength {strength.toFixed(2)}{' '}
+            <label title="How hard the guide holds the motion">Strength {strength.toFixed(2)}{' '}
               <input type="range" min={0.3} max={1.5} step={0.05} value={strength} onChange={(e) => setStrength(Number(e.target.value))} />
+            </label>
+            <label title="The guide steers the first part of the steps (layout, motion); the rest is left to the pictures and the prompt (the look). Lower = more photoreal, less exact.">
+              Guide for {Math.round(guideUntil * 100)}% of steps{' '}
+              <input type="range" min={0.3} max={1} step={0.05} value={guideUntil} onChange={(e) => setGuideUntil(Number(e.target.value))} />
+            </label>
+          </div>
+          <div className="refs">
+            <div className="hint">
+              Reference pictures (up to 9): a character sheet for each actor (face, front, back), and pictures of anything
+              that must look a certain way. Without them the people are invented from the descriptions.
+            </div>
+            {pics.map((p, i) => (
+              <div className="ref-row" key={p.id}>
+                <img src={p.url} alt="" />
+                <span className="muted">Picture {i + 1} is</span>
+                <select value={p.for} onChange={(e) => setPics((old) => old.map((q) => (q.id === p.id ? { ...q, for: e.target.value } : q)))}>
+                  {targets.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+                </select>
+                <button title="Remove" onClick={() => { URL.revokeObjectURL(p.url); setPics((old) => old.filter((q) => q.id !== p.id)); }}>×</button>
+              </div>
+            ))}
+            {pics.length < 9 && (
+              <label className="button-like">
+                + Add pictures
+                <input type="file" accept="image/*" multiple hidden onChange={(e) => { addPics(e.target.files); e.target.value = ''; }} />
+              </label>
+            )}
+            {hasPhoto && (
+              <label className="check">
+                <input type="checkbox" checked={usePhoto} onChange={(e) => setUsePhoto(e.target.checked)} /> also use the scene's photo for the look of the place
+              </label>
+            )}
+            <label className="check">
+              <input type="checkbox" checked={fast} onChange={(e) => setFast(e.target.checked)} /> fast (turbo, 4 steps: much quicker, weaker likeness)
             </label>
           </div>
           <button className="primary" disabled={!!busy || !recording || !status?.comfyui.online} onClick={makeVideo}

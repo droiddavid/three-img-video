@@ -93,7 +93,7 @@ def test_h3_length_and_workflow():
     assert h3_control_length(1) == 5 and h3_control_length(22) == 22 and h3_control_length(38) == 22 and h3_control_length(39) == 39
     assert h3_control_length(10_000) <= 362
     wf = h3_control_video_workflow(
-        reference_name="ref.png", control_video_name="g.mp4", prompt="p", width=864, height=480, length=124,
+        reference_names=["ref.png", "plant.png"], control_video_name="g.mp4", prompt="p", width=864, height=480, length=124,
         unet="u", clip="c", video_vae="v", audio_vae=None, turbo_lora=None, controlnet_patch="cn",
         strength=0.9, end_percent=1.0, steps=None, seed=1, fps=24.0)
     types = {n["class_type"] for n in wf.values()}
@@ -102,6 +102,10 @@ def test_h3_length_and_workflow():
     assert cn["inputs"]["strength"] == 0.9
     lv = next(n for n in wf.values() if n["class_type"] == "VHS_LoadVideo")
     assert lv["inputs"]["video"] == "g.mp4" and lv["inputs"]["frame_load_cap"] == 124
+    r2v = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
+    assert wf[r2v["ref_images.ref_image_1"][0]]["inputs"]["image"] == "plant.png" and "ref_images.ref_image_2" not in r2v
+    r2v = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
+    assert wf[r2v["ref_images.ref_image_1"][0]]["inputs"]["image"] == "plant.png" and "ref_images.ref_image_2" not in r2v
 
 
 def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
@@ -142,14 +146,20 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
     for name, fn in (("status", status), ("combo", combo), ("has_node", has_node), ("upload_image", upload),
                      ("queue_prompt", queue), ("wait_for", wait_for), ("download_outputs", download)):
         monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
-    r = client.post("/api/director/video", data={"recording_id": rid, "prompt": "two friends", "control": "pose", "strength": "0.8"},
-                    files={"reference": ("r.jpg", _jpeg(), "image/jpeg")})
+    roles = [{"for": "a", "label": "Ann"}, {"for": "plant", "label": "potted plant"}]
+    r = client.post("/api/director/video", data={"recording_id": rid, "prompt": "two friends", "control": "pose", "strength": "0.8",
+                                                 "roles": json.dumps(roles)},
+                    files=[("refs", ("r.jpg", _jpeg(), "image/jpeg")), ("refs", ("p.jpg", _jpeg("#228822"), "image/jpeg"))])
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["url"].endswith(".mp4") and body["control"] == "pose"
     lv = next(n for n in sent["wf"].values() if n["class_type"] == "VHS_LoadVideo")
     assert lv["inputs"]["video"].endswith("_pose.mp4")
-    assert "Exactly 2 people" in body["prompt"] and "Ann" in body["prompt"]
+    assert "Exactly 2 people" in body["prompt"] and "<Picture 1> is Ann's character sheet" in body["prompt"]
+    assert "<Picture 2> shows the potted plant" in body["prompt"]
+    r2v = next(n for n in sent["wf"].values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
+    assert "ref_images.ref_image_1" in r2v
+    assert not any(n["class_type"] == "LoraLoaderModelOnly" for n in sent["wf"].values())  # quality mode: no turbo
 
 
 def test_grey_guide_prompt_names_the_colours():
@@ -157,8 +167,8 @@ def test_grey_guide_prompt_names_the_colours():
 
     t = guide_prompt("A sunny street.", {"actors": [{"id": "a", "name": "Ann", "description": "woman in red"},
                                                     {"id": "b", "description": "tall man"}]}, "grey")
-    assert "blue figure in the guide video is Ann: woman in red" in t and "red figure in the guide video is b" in t
-    assert "not its flat grey" in t and t.strip().endswith("natural light.")
+    assert "blue figure in the guide video is Ann. woman in red" in t and "red figure in the guide video is b" in t
+    assert "not its flat grey" in t and t.strip().endswith("plain coloured surfaces.")
 
 
 def test_props_start_states_and_camera_sides():

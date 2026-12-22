@@ -134,3 +134,8 @@ button.danger { border-color: #b04a3a; color: #ffb4a8; }
 .director .caption { font-size: 12px; background: rgba(0, 0, 0, 0.35); padding: 4px 8px; border-radius: 4px; margin: 4px 0; }
 .director .recorded { margin: 6px 0; font-size: 12px; }
 .director .recorded a { margin-right: 6px; }
+.director .refs { margin: 8px 0; }
+.director .ref-row { display: flex; align-items: center; gap: 6px; margin: 4px 0; font-size: 12px; }
+.director .ref-row img { width: 44px; height: 44px; object-fit: cover; border-radius: 4px; }
+.director .ref-row select { flex: 1; min-width: 0; }
+.director .button-like { display: inline-block; padding: 5px 10px; border: 1px dashed #555b66; border-radius: 6px; cursor: pointer; font-size: 12px; margin: 4px 0; }
