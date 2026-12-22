@@ -33,7 +33,7 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "vendor"))
 
-DEFAULT_MOGE = "Ruicheng/moge-2-vitl-normal"
+DEFAULT_MOGE = "microsoft/moge-2-vitl-normal"
 DEFAULT_DETECTOR = "IDEA-Research/grounding-dino-tiny"
 DEFAULT_SEGMENTER = "facebook/sam2.1-hiera-small"
 STRUCTURE = ("floor", "wall", "ceiling", "background")
@@ -53,6 +53,18 @@ def _jsonable(o):
 
 def step(name: str, pct: float, detail: str = "") -> None:
     emit(step=name, pct=round(pct, 1), detail=detail)
+
+
+def retry(fn, *a, **k):
+    """Hugging Face downloads on Windows sometimes fail once with WinError 1314 (a race between parallel
+    downloads making links in the cache). Trying again works."""
+    for attempt in range(3):
+        try:
+            return fn(*a, **k)
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(1 + attempt)
 
 
 def device_name(requested: str) -> str:
@@ -103,11 +115,11 @@ def cmd_check(args) -> dict:
         from huggingface_hub import hf_hub_download, snapshot_download
 
         step("downloading MoGe-2", 10)
-        hf_hub_download(args.moge, "model.pt")
+        retry(hf_hub_download, args.moge, "model.pt")
         step("downloading Grounding DINO", 50)
-        snapshot_download(args.detector)
+        retry(snapshot_download, args.detector, max_workers=1)
         step("downloading SAM 2", 80)
-        snapshot_download(args.segmenter if info["sam2"] else "facebook/sam-vit-base")
+        retry(snapshot_download, args.segmenter if info["sam2"] else "facebook/sam-vit-base", max_workers=1)
         info["downloaded"] = True
     return info
 
@@ -119,7 +131,7 @@ def measure(image: Image.Image, args, device: str) -> dict:
     from moge.model.v2 import MoGeModel
 
     step("measuring the photo (MoGe-2)", 5, "loading the model (the first run downloads it, about 1.3 GB)")
-    model = MoGeModel.from_pretrained(args.moge).to(device).eval()
+    model = retry(MoGeModel.from_pretrained, args.moge).to(device).eval()
     step("measuring the photo (MoGe-2)", 12, "estimating depth and camera")
     arr = np.asarray(image, dtype=np.float32) / 255.0
     t = torch.tensor(arr, device=device).permute(2, 0, 1)
@@ -165,8 +177,8 @@ def detect(image: Image.Image, labels: list[str], args, device: str) -> list[dic
     from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
 
     step("finding the objects (Grounding DINO)", 20, ", ".join(labels[:12]))
-    proc = AutoProcessor.from_pretrained(args.detector)
-    det = AutoModelForZeroShotObjectDetection.from_pretrained(args.detector).to(device).eval()
+    proc = retry(AutoProcessor.from_pretrained, args.detector)
+    det = retry(AutoModelForZeroShotObjectDetection.from_pretrained, args.detector).to(device).eval()
     found: list[dict] = []
     # Grounding DINO reads at most ~256 text tokens; a few labels per pass also finds more.
     for k in range(0, len(labels), 8):
@@ -216,8 +228,8 @@ def segment(image: Image.Image, dets: list[dict], args, device: str) -> list[np.
     try:
         from transformers import Sam2Model, Sam2Processor
 
-        proc = Sam2Processor.from_pretrained(args.segmenter)
-        model = Sam2Model.from_pretrained(args.segmenter).to(device).eval()
+        proc = retry(Sam2Processor.from_pretrained, args.segmenter)
+        model = retry(Sam2Model.from_pretrained, args.segmenter).to(device).eval()
         v2 = True
     except Exception:  # older transformers: the original SAM
         from transformers import SamModel, SamProcessor

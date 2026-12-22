@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     # Photo -> 3D (MoGe-2 + Grounding DINO + SAM 2, run by app/workers/photo3d_worker.py).
     # A Python with PyTorch + CUDA. Empty = ComfyUI Desktop's own (~/Documents/ComfyUI/.venv), which has everything.
     vision_python: str = ""
-    photo3d_moge_model: str = "Ruicheng/moge-2-vitl-normal"
+    photo3d_moge_model: str = "microsoft/moge-2-vitl-normal"
     photo3d_detector: str = "IDEA-Research/grounding-dino-tiny"
     photo3d_segmenter: str = "facebook/sam2.1-hiera-small"
     photo3d_max_side: int = 1024  # photo size MoGe measures (long side, pixels)

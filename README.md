@@ -90,7 +90,7 @@ To change the backend port, edit `PORT` in `backend\.env` and the two URLs in `f
 build the scene from the photo itself instead of asking the language model to design it:
 
 1. Ollama names the things in the photo (chair, table, bookshelf...), then is unloaded to free the GPU.
-2. **MoGe-2** (Microsoft, MIT) measures the photo: a 3D point in metres for every pixel and the camera's field of view.
+2. **MoGe-2** (Microsoft; code MIT, model weights CC BY-NC-SA 4.0 = non-commercial) measures the photo: a 3D point in metres for every pixel and the camera's field of view.
 3. **Grounding DINO** finds each named thing and **SAM 2** cuts it out exactly.
 4. The floor, walls and ceiling are found as flat planes; the scene is turned upright (floor at y = 0).
    Every object, and the room, becomes a mesh textured with its piece of the photo. Solid sheets are added
