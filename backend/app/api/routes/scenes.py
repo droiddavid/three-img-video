@@ -1,18 +1,22 @@
 import base64
+import hashlib
 import json
 import time
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
+from app.core import jobs
 from app.core.config import settings
 from app.core.files import new_name
 from app.models.scene import SceneSpec
+from app.services.comfyui_service import ComfyUIService
+from app.services.compare import depth_notes, similarity
 from app.services.ollama_service import OllamaError, OllamaService
 
 router = APIRouter(prefix="/scenes", tags=["scenes"])
 
-# Live progress of running generations, keyed by a client-chosen id (polled by the UI).
-PROGRESS: dict[str, dict] = {}
+# Live progress of running jobs, keyed by a client-chosen id (polled by the UI). Shared with /api/jobs.
+PROGRESS = jobs.PROGRESS
 
 MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
@@ -47,21 +51,15 @@ async def generate_scene(
             raise HTTPException(400, f"current_scene is not JSON: {e}") from e
 
     started = time.perf_counter()
-    job = job_id[:64] if job_id.replace("-", "").isalnum() else ""
-
-    def progress(stats: dict) -> None:
-        if job:
-            PROGRESS[job] = {**stats, "elapsed_s": round(time.perf_counter() - started, 1)}
-
-    if job:
-        PROGRESS[job] = {"phase": "loading", "tokens": 0, "thinking_tokens": 0, "elapsed_s": 0}
+    job = jobs.clean_id(job_id)
+    progress = jobs.progress_hook(job, started)
+    jobs.set_progress(job, started, phase="loading", tokens=0, thinking_tokens=0)
+    svc = OllamaService()
     try:
-        svc = OllamaService()
-        spec = await svc.design_scene(prompt, instructions, images_b64, current, model or None, on_progress=progress)
+        spec = await jobs.run_job(job, svc.design_scene(prompt, instructions, images_b64, current, model or None,
+                                                         on_progress=progress))
     except OllamaError as e:
         raise HTTPException(502, str(e)) from e
-    finally:
-        PROGRESS.pop(job, None)
     elapsed = round(time.perf_counter() - started, 1)
 
     scene_id = new_name("scene", "")
@@ -70,6 +68,87 @@ async def generate_scene(
               "elapsed_s": elapsed, "scene": spec.model_dump()}
     (settings.scenes_dir / f"{scene_id}.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
     return record
+
+
+# Depth maps of reference images, by content hash, so each target is measured once per session.
+_TARGET_DEPTH: dict[str, bytes | None] = {}
+
+
+async def _target_depth(data: bytes) -> bytes | None:
+    key = hashlib.sha1(data).hexdigest()
+    if key not in _TARGET_DEPTH:
+        src = settings.images_dir / f"target_{key[:12]}.png"
+        src.write_bytes(data)
+        try:
+            out = await ComfyUIService().depth_map(src, settings.images_dir)
+            _TARGET_DEPTH[key] = out.read_bytes() if out else None
+        except Exception:  # depth is an extra; never fail the round over it
+            _TARGET_DEPTH[key] = None
+    return _TARGET_DEPTH[key]
+
+
+@router.post("/refine")
+async def refine_scene(
+    scene: str = Form(...),
+    target: UploadFile = File(...),
+    render: UploadFile = File(...),
+    render_depth: UploadFile | None = File(None),
+    prompt: str = Form(""),
+    instructions: str = Form(""),
+    image_description: str = Form(""),
+    model: str = Form(""),
+    round_no: int = Form(1),
+    edit: bool = Form(True),
+    target_score: float = Form(11.0),
+    job_id: str = Form(""),
+):
+    """One iteration: compare a render of the scene with the target image (vision model + measurements),
+    then let the model edit the scene to close the gap. The client renders, calls this, rebuilds, repeats."""
+    try:
+        current = json.loads(scene)
+    except json.JSONDecodeError as e:
+        raise HTTPException(400, f"scene is not JSON: {e}") from e
+    target_bytes, render_bytes = await target.read(), await render.read()
+    if not target_bytes or not render_bytes:
+        raise HTTPException(400, "target and render images are required")
+    started = time.perf_counter()
+    job = jobs.clean_id(job_id)
+    progress = jobs.progress_hook(job, started)
+    jobs.set_progress(job, started, phase="loading", step="measuring the render")
+
+    measured = similarity(target_bytes, render_bytes)
+    notes, depth_agreement = "", None
+    if render_depth is not None:
+        rd = await render_depth.read()
+        td = await _target_depth(target_bytes) if rd else None
+        if td and rd:
+            notes, depth_agreement = depth_notes(td, rd)
+
+    svc = OllamaService()
+    t64, r64 = base64.b64encode(target_bytes).decode(), base64.b64encode(render_bytes).decode()
+
+    async def work():
+        critique = await svc.critique(t64, r64, prompt, image_description, notes, model or None, on_progress=progress)
+        new_scene = None
+        if edit and critique["score"] < target_score:  # good enough: no edit needed
+            new_scene = (await svc.refine_scene(current, critique, t64, prompt, instructions, image_description,
+                                                model or None, on_progress=progress)).model_dump()
+        return critique, new_scene
+
+    try:
+        critique, new_scene = await jobs.run_job(job, work())
+    except OllamaError as e:
+        raise HTTPException(502, str(e)) from e
+    return {
+        "round": round_no,
+        "score": critique["score"],
+        "critique": critique,
+        "measured": {**measured, "depth": depth_agreement},
+        "depth_notes": notes,
+        "depth_used": depth_agreement is not None,
+        "scene": new_scene,
+        "elapsed_s": round(time.perf_counter() - started, 1),
+    }
 
 
 @router.get("/progress/{job_id}")

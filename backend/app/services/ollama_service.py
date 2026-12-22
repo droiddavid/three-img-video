@@ -9,7 +9,18 @@ from pydantic import ValidationError
 
 from app.core.config import settings
 from app.models.scene import SceneLight, SceneSpec, ollama_json_schema
-from app.services.scene_prompt import DESCRIBE_PROMPT, SYSTEM_PROMPT, build_user_message
+from app.services.scene_prompt import CRITIC_PROMPT, DESCRIBE_PROMPT, EDITOR_RULES, SYSTEM_PROMPT, build_user_message
+
+CRITIC_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "score": {"type": "number"},
+        "matches": {"type": "array", "items": {"type": "string"}},
+        "differences": {"type": "array", "items": {"type": "string"}},
+        "actions": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["score", "differences", "actions"],
+}
 
 log = logging.getLogger(__name__)
 
@@ -184,6 +195,80 @@ class OllamaService:
         text = await self.chat([{"role": "user", "content": ask}], model=model, step="writing the image prompt", num_predict=300)
         return text.strip().strip('"').strip()
 
+    async def critique(self, target_b64: str, render_b64: str, prompt: str = "", description: str = "",
+                       depth_notes: str = "", model: str | None = None,
+                       on_progress: Callable[[dict], None] | None = None) -> dict:
+        """Compare a render of the scene with the target image: score 0-10, differences, and fixes to make."""
+        return await _critique(self, target_b64, render_b64, prompt, description, depth_notes, model, on_progress)
+
+    async def refine_scene(
+        self, scene: dict, critique: dict, target_b64: str, prompt: str = "", instructions: str = "",
+        description: str = "", model: str | None = None, on_progress: Callable[[dict], None] | None = None,
+    ) -> SceneSpec:
+        """Apply the critic's fixes to the scene and return the complete updated scene."""
+        parts = [EDITOR_RULES, f"USER REQUEST: {prompt.strip()}"]
+        if instructions.strip():
+            parts.append(f"BUILD INSTRUCTIONS: {instructions.strip()}")
+        if description.strip():
+            parts.append("TARGET IMAGE DESCRIPTION:\n" + description.strip()[:2500])
+        parts.append("CRITIC (score %s/10)\nDifferences:\n- %s\nActions:\n- %s" % (
+            critique.get("score"), "\n- ".join(critique.get("differences", [])) or "(none)",
+            "\n- ".join(critique.get("actions", [])) or "(none)"))
+        parts.append("CURRENT SCENE JSON:\n" + json.dumps(scene, separators=(",", ":")))
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "\n\n".join(parts), "images": [target_b64]},
+        ]
+        last_err = ""
+        for attempt in range(2):
+            raw = await self.chat(messages, model=model, fmt=ollama_json_schema(), on_progress=on_progress,
+                                  step="improving the scene" if attempt == 0 else "fixing the scene")
+            try:
+                spec = SceneSpec.model_validate(_extract_json(raw))
+                if not spec.objects:
+                    raise ValueError("the scene has no objects")
+                return _finalise(spec)
+            except (ValueError, ValidationError) as e:
+                last_err = str(e)
+                messages += [
+                    {"role": "assistant", "content": raw[:4000]},
+                    {"role": "user", "content": f"That was not valid ({last_err[:300]}). Reply again with the full scene as valid JSON only."},
+                ]
+        raise OllamaError(f"The model did not return a usable scene: {last_err}")
+
+    async def list_objects(self, image_b64: str, prompt: str = "", model: str | None = None,
+                           on_progress: Callable[[dict], None] | None = None) -> list[str]:
+        """Names of the kinds of things in a photo, for the object detector (photo -> 3D)."""
+        text = (
+            "List the distinct kinds of physical things visible in this photo, so an object detector can find "
+            "and cut out each one. Use short, common English nouns (1-2 words, singular), for example 'chair', "
+            "'table', 'bookshelf', 'armchair', 'window', 'lamp', 'tree', 'car', 'person'. Most prominent first, "
+            "at most 20. Leave out walls, floor, ceiling, sky and ground. Reply as JSON: {\"objects\": [...]}."
+        )
+        if prompt.strip():
+            text += f"\n\nThe user describes the scene as: {prompt.strip()}"
+        raw = await self.chat(
+            [{"role": "user", "content": text, "images": [image_b64]}], model=model,
+            fmt={"type": "object", "properties": {"objects": {"type": "array", "items": {"type": "string"}}},
+                 "required": ["objects"]},
+            on_progress=on_progress, step="naming the objects in your photo", num_predict=600,
+        )
+        names = _extract_json(raw).get("objects") or []
+        out: list[str] = []
+        for n in names:
+            n = " ".join(str(n).lower().replace("_", " ").split())[:30]
+            if n and n not in out:
+                out.append(n)
+        return out[:20]
+
+    async def unload(self, model: str | None = None) -> None:
+        """Free the model's GPU memory now (keep_alive 0), so the next GPU job has room. Errors are ignored."""
+        try:
+            async with self._client(30) as c:
+                await c.post("/api/generate", json={"model": model or self.model, "keep_alive": 0})
+        except httpx.HTTPError:
+            pass
+
     async def describe_images(
         self,
         images_b64: list[str],
@@ -244,6 +329,31 @@ class OllamaService:
                     {"role": "user", "content": f"That was not valid ({last_err[:300]}). Reply again with the full scene as valid JSON only."},
                 ]
         raise OllamaError(f"The model did not return a usable scene: {last_err}")
+
+
+async def _critique(
+    svc: "OllamaService", target_b64: str, render_b64: str, prompt: str, description: str, depth_notes: str,
+    model: str | None, on_progress: Callable[[dict], None] | None,
+) -> dict:
+    extra = ""
+    if prompt.strip():
+        extra += f"\n\nWhat the user asked for: {prompt.strip()}"
+    if description.strip():
+        extra += f"\n\nA description of the TARGET written earlier:\n{description.strip()[:2500]}"
+    if depth_notes:
+        extra += f"\n\nMEASURED DEPTH (from depth maps of both pictures; use it, it is more reliable than your eyes):\n{depth_notes}"
+    raw = await svc.chat(
+        [{"role": "user", "content": CRITIC_PROMPT + extra, "images": [target_b64, render_b64]}],
+        model=model, fmt=CRITIC_SCHEMA, on_progress=on_progress, step="comparing with your image", num_predict=1500,
+    )
+    data = _extract_json(raw)
+    try:
+        score = max(0.0, min(10.0, float(data.get("score", 0))))
+    except (TypeError, ValueError):
+        score = 0.0
+    as_list = lambda v: [str(x) for x in v][:12] if isinstance(v, list) else []  # noqa: E731
+    return {"score": round(score, 1), "matches": as_list(data.get("matches")),
+            "differences": as_list(data.get("differences")), "actions": as_list(data.get("actions"))}
 
 
 def _extract_json(raw: str) -> dict:

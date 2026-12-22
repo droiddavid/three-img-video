@@ -202,3 +202,30 @@ def h3_still_workflow(
     wf["10"] = {"class_type": "BasicScheduler", "inputs": {"model": model_ref, "scheduler": "simple", "steps": steps, "denoise": 1.0}}
     wf["11"] = {"class_type": "BasicGuider", "inputs": {"model": model_ref, "conditioning": ["7", 0]}}
     return wf
+
+
+def hunyuan3d_workflow(image_name: str, checkpoint: str, seed: int = 0, steps: int = 20, cfg: float = 6.0,
+                       octree_resolution: int = 256, sampling_input: bool = False) -> dict:
+    """Image -> untextured 3D mesh (GLB) with ComfyUI's built-in Hunyuan3D-2 nodes (about 5-6 GB of VRAM).
+
+    Same graph as ComfyUI's "Hunyuan3D 2.0 image to model" template: CLIP-vision of the cut-out object,
+    flow sampling, voxel decode, surface-net mesh, SaveGLB.
+    """
+    sampling = {"model": ["1", 0], "shift": 1.0}
+    if sampling_input:  # newer ComfyUI builds added a "sampling" dropdown to this node
+        sampling["sampling"] = "flow"
+    return {
+        "1": {"class_type": "ImageOnlyCheckpointLoader", "inputs": {"ckpt_name": checkpoint}},
+        "2": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "3": {"class_type": "CLIPVisionEncode", "inputs": {"clip_vision": ["1", 1], "image": ["2", 0], "crop": "center"}},
+        "4": {"class_type": "Hunyuan3Dv2Conditioning", "inputs": {"clip_vision_output": ["3", 0]}},
+        "5": {"class_type": "ModelSamplingAuraFlow", "inputs": sampling},
+        "6": {"class_type": "EmptyLatentHunyuan3Dv2", "inputs": {"resolution": 3072, "batch_size": 1}},
+        "7": {"class_type": "KSampler", "inputs": {
+            "model": ["5", 0], "positive": ["4", 0], "negative": ["4", 1], "latent_image": ["6", 0],
+            "seed": seed, "steps": steps, "cfg": cfg, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}},
+        "8": {"class_type": "VAEDecodeHunyuan3D", "inputs": {
+            "samples": ["7", 0], "vae": ["1", 2], "num_chunks": 8000, "octree_resolution": octree_resolution}},
+        "9": {"class_type": "VoxelToMesh", "inputs": {"voxel": ["8", 0], "algorithm": "surface net", "threshold": 0.6}},
+        "10": {"class_type": "SaveGLB", "inputs": {"mesh": ["9", 0], "filename_prefix": "three_img_video/mesh"}},
+    }

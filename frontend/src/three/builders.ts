@@ -61,6 +61,7 @@ interface Ctx {
 type Builder = (o: SceneObject, g: THREE.Group, tex: TextureLookup, ctx: Ctx) => void;
 
 const builders: Record<string, Builder> = {
+  mesh: (o, g) => buildMeasuredMesh(o, g),
   terrain: (o, g) => buildTerrain(o, g, groundTexture()),
   water: (o, g) => buildWater(o, g),
   rock: (o, g) => buildRock(o, g),
@@ -316,11 +317,126 @@ export type { World };
  * Builds one object. `world` (from makeWorld over all objects) supplies the ground height, so
  * objects sit on hills, and forests and paths follow the terrain.
  */
+const LOOKS: Record<string, THREE.MeshStandardMaterialParameters> = {
+  matte: { roughness: 0.9, metalness: 0 },
+  glossy: { roughness: 0.15, metalness: 0.05 },
+  metal: { roughness: 0.25, metalness: 0.9 },
+  glass: { roughness: 0.05, metalness: 0, transparent: true, opacity: 0.35, depthWrite: false },
+  emissive: { roughness: 0.6, metalness: 0 },
+  fabric: { roughness: 0.95, metalness: 0 },
+  wood: { roughness: 0.7, metalness: 0 },
+  stone: { roughness: 0.9, metalness: 0 },
+  plastic: { roughness: 0.4, metalness: 0 },
+  water: { roughness: 0.05, metalness: 0.1, transparent: true, opacity: 0.8 },
+};
+
+/** General surface looks: the same rule for any object in any scene. */
+function applyMaterial(g: THREE.Group, look: string, color: string) {
+  const params = LOOKS[look];
+  if (!params) return;
+  g.userData.material = look;
+  g.traverse((c) => {
+    const m = c as THREE.Mesh;
+    if (!m.isMesh) return;
+    const swap = (src: THREE.Material) => {
+      const std = src as THREE.MeshStandardMaterial;
+      if (!std.isMeshStandardMaterial) return src;
+      const next = std.clone();
+      next.setValues(params);
+      if (look === 'emissive') {
+        next.emissive = new THREE.Color(color);
+        next.emissiveIntensity = 1.5;
+      }
+      return next;
+    };
+    m.material = Array.isArray(m.material) ? m.material.map(swap) : swap(m.material);
+    if (look === 'glass' || look === 'water') m.castShadow = false;
+  });
+}
+
+/** Rows of identical things (seats, windows, lights, columns): copies of the parts, each `step` further along. */
+function repeatParts(g: THREE.Group, count: number, step: [number, number, number]) {
+  const parts = [...g.children];
+  const n = Math.min(60, Math.max(1, Math.round(count)));
+  for (let i = 1; i < n; i++) {
+    const copy = new THREE.Group();
+    copy.name = `${g.name}#${i + 1}`;
+    copy.position.set(step[0] * i, step[1] * i, step[2] * i);
+    parts.forEach((p) => copy.add(p.clone()));
+    g.add(copy);
+  }
+}
+
+// ------------------------------------------------------------------ meshes measured from a photo
+
+const pendingMeshes = new Set<Promise<void>>();
+
+/** Resolves once every photo mesh that is loading has arrived (used before rendering for comparisons). */
+export function meshesReady(): Promise<void> {
+  return Promise.allSettled([...pendingMeshes]).then(() => undefined);
+}
+
+const srgbToLinear = (c: number) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+
+/**
+ * Loads a binary mesh written by the photo-to-3D worker: float32 positions, [float32 uvs], [float32 colours],
+ * uint32 indices. The surface is unlit and not tone-mapped, so from the photo's camera it looks like the photo.
+ */
+function buildMeasuredMesh(o: SceneObject, g: THREE.Group) {
+  const info = o.mesh_info;
+  if (!o.mesh_url || !info) {
+    g.add(box(o.size[0], o.size[1], o.size[2], mat(o.color)));
+    return;
+  }
+  const job = (async () => {
+    const res = await fetch(o.mesh_url!);
+    if (!res.ok) throw new Error(`Could not load ${o.mesh_url}`);
+    const buf = await res.arrayBuffer();
+    const n = info.vertices;
+    let off = 0;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(buf, off, n * 3), 3));
+    off += n * 12;
+    if (info.uv) {
+      geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(buf, off, n * 2), 2));
+      off += n * 8;
+    }
+    if (info.color) {
+      const col = new Float32Array(buf.slice(off, off + n * 12));
+      for (let i = 0; i < col.length; i++) col[i] = srgbToLinear(col[i]);
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      off += n * 12;
+    }
+    geo.setIndex(new THREE.BufferAttribute(new Uint32Array(buf, off, info.indices), 1));
+    geo.computeBoundingSphere();
+    const material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, toneMapped: false, vertexColors: info.color });
+    if (o.texture_url && info.uv) {
+      const t = await new THREE.TextureLoader().loadAsync(o.texture_url);
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = 4;
+      material.map = t;
+    } else if (!info.color) {
+      material.color.set(o.color);
+    }
+    const m = new THREE.Mesh(geo, material);
+    m.name = `${o.id}:surface`;
+    m.castShadow = true;
+    g.add(m);
+  })().catch((e) => {
+    console.error(e);
+    g.add(box(o.size[0], o.size[1], o.size[2], mat(o.color)));
+  });
+  pendingMeshes.add(job);
+  job.finally(() => pendingMeshes.delete(job));
+}
+
 export function buildObject(o: SceneObject, tex: TextureLookup, world: World, y: number): THREE.Group {
   const g = new THREE.Group();
   g.name = o.id;
   g.userData = { id: o.id, label: o.label, kind: o.kind, group: o.group ?? null };
   (builders[o.kind] ?? builders.box)(o, g, tex, { world, y });
+  if (o.material && o.kind !== 'terrain') applyMaterial(g, o.material, o.color);
+  if ((o.repeat_count ?? 1) > 1 && o.repeat_step && o.kind !== 'terrain') repeatParts(g, o.repeat_count!, o.repeat_step);
   g.position.set(o.position[0], y, o.position[2]);
   // Forests and paths are laid out in world axes, so they ignore rotation.
   if (o.kind !== 'forest' && o.kind !== 'path') g.rotation.set(o.rotation[0] * DEG, o.rotation[1] * DEG, o.rotation[2] * DEG);

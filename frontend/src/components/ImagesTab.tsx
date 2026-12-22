@@ -21,6 +21,8 @@ interface Props {
   selected: MediaFile | null;
   onSelect: (img: MediaFile, batch: ImageBatch) => void;
   onConvert: () => void;
+  /** Measured photo-to-3D (MoGe-2 + SAM 2) instead of the language model designing the scene. */
+  onConvertPhoto: () => void;
   converting: boolean;
 }
 
@@ -30,6 +32,10 @@ export default function ImagesTab(p: Props) {
       <div className="toolbar">
         <button className="primary" disabled={!p.selected || p.converting} onClick={p.onConvert}>
           {p.converting ? 'Converting…' : 'Convert selected image to 3D'}
+        </button>
+        <button disabled={!p.selected || p.converting} onClick={p.onConvertPhoto}
+          title="Measures the picture itself (MoGe-2) and cuts out each object (SAM 2): the 3D view matches the image">
+          Photo → 3D (measured)
         </button>
         <label className="check" style={{ marginTop: 0 }}>
           Checkpoint

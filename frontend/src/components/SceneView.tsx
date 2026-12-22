@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, type ComponentRef, type RefObject } from 'r
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
-import { buildObject, makeWorld, settle } from '../three/builders';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { buildObject, makeWorld, meshesReady, settle } from '../three/builders';
 import { isIndoor } from '../three/world';
 import type { SceneSpec } from '../types/scene';
 
@@ -15,6 +16,8 @@ export interface SceneHandle {
   eyeLevel: () => void;
   /** Orbit the camera once around the target and return JPEG frames. */
   captureTurntable: (frames: number, onProgress?: (i: number) => void) => Promise<Blob[]>;
+  /** Render the finished scene from the scene's own camera at w x h: colour image and depth map (for comparing with a target). */
+  renderView: (w: number, h: number) => Promise<{ image: Blob; depth: Blob }>;
 }
 
 interface Props {
@@ -24,12 +27,14 @@ interface Props {
   imageUrls: string[];
   handleRef: RefObject<SceneHandle | null>;
   onBuilt: () => void;
+  /** Skip the one-by-one build animation (used between refinement rounds). */
+  instant?: boolean;
 }
 
-export default function SceneView({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) {
+export default function SceneView({ spec, buildKey, imageUrls, handleRef, onBuilt, instant }: Props) {
   return (
     <Canvas shadows camera={{ fov: 50, near: 0.05, far: 2000 }} gl={{ preserveDrawingBuffer: true, antialias: true }} dpr={[1, 2]}>
-      <SceneContent spec={spec} buildKey={buildKey} imageUrls={imageUrls} handleRef={handleRef} onBuilt={onBuilt} />
+      <SceneContent spec={spec} buildKey={buildKey} imageUrls={imageUrls} handleRef={handleRef} onBuilt={onBuilt} instant={instant} />
     </Canvas>
   );
 }
@@ -54,8 +59,23 @@ const easeOutBack = (t: number) => {
   return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
 };
 
-function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) {
+function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant }: Props) {
   const { gl, scene, camera } = useThree();
+  const instantRef = useRef(instant);
+  instantRef.current = instant;
+
+  // A soft studio environment so metal, glass and glossy surfaces have something to reflect.
+  useEffect(() => {
+    const pm = new THREE.PMREMGenerator(gl);
+    const env = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environment = env;
+    scene.environmentIntensity = 0.3;
+    return () => {
+      scene.environment = null;
+      env.dispose();
+      pm.dispose();
+    };
+  }, [gl, scene]);
   const controls = useRef<ComponentRef<typeof OrbitControls>>(null);
   const root = useRef<THREE.Group>(null);
   const anim = useRef({ start: 0, step: 0.2, dur: 0.45, done: true, presenting: false });
@@ -93,6 +113,8 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
   // Indoors: walls that stand between the camera and the room are hidden (a "cutaway"), together with the
   // windows, doors and pictures on them, so you can always see inside while orbiting.
   const indoor = useMemo(() => isIndoor(spec.objects), [spec]);
+  // Measured from a photo: keep the photo's viewpoint (no auto-orbit) and no helper grid.
+  const photo = useMemo(() => spec.objects.some((o) => o.kind === 'mesh'), [spec]);
   const cutaway = useMemo(() => {
     if (!indoor) return [];
     const floors = spec.objects.filter((o) => o.kind === 'floor' || o.kind === 'wall');
@@ -191,12 +213,18 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
     scene.background = new THREE.Color(spec.background || '#1b1d22');
     scene.fog = spec.fog && spec.fog > 0 ? new THREE.FogExp2(spec.background || '#9fc3e0', spec.fog) : null;
     const view = roomView ?? { position: spec.camera.position, target: spec.camera.target };
+    if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
+      (camera as THREE.PerspectiveCamera).fov = roomView ? 50 : spec.camera.fov ?? 50;
+      camera.updateProjectionMatrix();
+    }
     camera.position.set(...view.position);
     controls.current?.target.set(...view.target);
     camera.lookAt(...view.target);
     controls.current?.update();
     const n = Math.max(1, built.length);
-    anim.current = { start: performance.now() / 1000, step: Math.min(0.3, 5 / n), dur: 0.45, done: false, presenting: false };
+    anim.current = instantRef.current
+      ? { start: performance.now() / 1000 - 1, step: 0, dur: 0.01, done: false, presenting: false }
+      : { start: performance.now() / 1000, step: Math.min(0.3, 5 / n), dur: 0.45, done: false, presenting: false };
     if (controls.current) controls.current.autoRotate = false;
     return () => {
       built.forEach((g) => g.traverse((c) => {
@@ -232,7 +260,7 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
     if (finished) {
       a.done = true;
       a.presenting = true;
-      if (controls.current) controls.current.autoRotate = true; // "Present": slow orbit until the user drags
+      if (controls.current) controls.current.autoRotate = !photo; // "Present": slow orbit until the user drags
       onBuilt();
     }
   });
@@ -363,6 +391,55 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
           gl.render(scene, camera);
         }
       },
+      renderView: async (w, h) => {
+        const cam = camera as THREE.PerspectiveCamera;
+        capturing.current = true;
+        const c = controls.current;
+        const wasAuto = c?.autoRotate ?? false;
+        if (c) c.autoRotate = false;
+        // Finish the build animation so every object is at full size and in place.
+        built.forEach((g) => {
+          g.userData.revealed = true;
+          if (g.userData.kind !== 'terrain') {
+            g.scale.setScalar(1);
+            g.position.y = g.userData.finalY;
+          }
+        });
+        // let the next frame finish the animation normally (that also reports "built")
+        if (!anim.current.done) anim.current.start = -1e6;
+        const saved = { pos: cam.position.clone(), fov: cam.fov, aspect: cam.aspect, target: c ? c.target.clone() : null };
+        const savedSize = gl.getSize(new THREE.Vector2());
+        const savedRatio = gl.getPixelRatio();
+        try {
+          cam.position.set(...spec.camera.position);
+          cam.fov = spec.camera.fov ?? 50;
+          cam.aspect = w / h;
+          cam.updateProjectionMatrix();
+          cam.lookAt(...spec.camera.target);
+          cam.updateMatrixWorld();
+          applyCutaway.current();
+          gl.setPixelRatio(1);
+          gl.setSize(w, h, false);
+          await meshesReady();
+          const image = await handleRef.current!.snapshot();
+          const depth = await handleRef.current!.depthPass();
+          return { image, depth };
+        } finally {
+          gl.setPixelRatio(savedRatio);
+          gl.setSize(savedSize.x, savedSize.y, false);
+          cam.position.copy(saved.pos);
+          cam.fov = saved.fov;
+          cam.aspect = saved.aspect;
+          cam.updateProjectionMatrix();
+          if (c && saved.target) {
+            c.target.copy(saved.target);
+            c.autoRotate = wasAuto;
+            c.update();
+          } else if (saved.target) cam.lookAt(saved.target);
+          capturing.current = false;
+          applyCutaway.current();
+        }
+      },
       captureTurntable: async (frames, onProgress) => {
         capturing.current = true;
         const c = controls.current;
@@ -455,7 +532,7 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt }: Props) 
         />
       )}
       <group ref={root} />
-      {!world.hasTerrain && <gridHelper args={[40, 40, '#3a3d45', '#2a2c33']} position={[0, -0.002, 0]} />}
+      {!world.hasTerrain && !photo && <gridHelper args={[40, 40, '#3a3d45', '#2a2c33']} position={[0, -0.002, 0]} />}
       <OrbitControls
         ref={controls}
         makeDefault

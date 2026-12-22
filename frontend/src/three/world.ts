@@ -144,7 +144,7 @@ export function settle(objects: SceneObject[], world: World): Map<string, number
     const [x, y, z] = o.position;
     const h = o.size[1];
     let fy: number;
-    if (o.kind === 'terrain' || o.kind === 'forest' || o.kind === 'path') fy = y;
+    if (o.kind === 'terrain' || o.kind === 'forest' || o.kind === 'path' || o.kind === 'mesh') fy = y; // measured or laid out: keep as is
     else if (o.kind === 'floor') fy = floorY(o);
     else if (o.on && objects.some((t) => t.id === o.on && t.kind === 'terrain')) fy = world.heightAt(x, z) + Math.max(0, y);
     else {

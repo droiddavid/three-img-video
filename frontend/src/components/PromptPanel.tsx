@@ -9,6 +9,13 @@ export interface ImageGenInput {
   count: number;
 }
 
+export interface PhotoInput {
+  image: File;
+  prompt: string;
+  model: string;
+  full3d: boolean;
+}
+
 export interface PromptInput {
   prompt: string;
   instructions: string;
@@ -27,6 +34,10 @@ interface Props {
   onGenerateImages: (input: ImageGenInput) => void;
   generatingImages: boolean;
   comfyOnline: boolean;
+  onPhoto3D: (input: PhotoInput) => void;
+  busy3d: boolean;
+  full3d: boolean;
+  onFull3d: (v: boolean) => void;
 }
 
 /** Why image generation may not work right now (shown under the button; the button itself stays usable). */
@@ -46,6 +57,7 @@ const EXAMPLE_PROMPT = 'Build a room with three walls leaving one open. Place a 
 
 export default function PromptPanel({
   status, stage, hasScene, images, onImagesChange, onSubmit, onGenerateImages, generatingImages, comfyOnline,
+  onPhoto3D, busy3d, full3d, onFull3d,
 }: Props) {
   const [count, setCount] = useState(4);
   const [prompt, setPrompt] = useState(EXAMPLE_PROMPT);
@@ -142,6 +154,22 @@ export default function PromptPanel({
               <button type="button" title="Remove" onClick={() => onImagesChange(images.filter((_, j) => j !== i))}>×</button>
             </div>
           ))}
+        </div>
+      )}
+      {images.length > 0 && (
+        <div className="photo3d-box">
+          <button
+            type="button"
+            disabled={busy3d || busy}
+            title="Measures the photo itself (MoGe-2), cuts out each object (SAM 2) and builds the 3D scene from it"
+            onClick={() => onPhoto3D({ image: images[0], prompt, model, full3d })}
+          >
+            {busy3d ? 'Building 3D from photo…' : `Build 3D from photo #0 (measured)`}
+          </button>
+          <label className="check">
+            <input type="checkbox" checked={full3d} onChange={(e) => onFull3d(e.target.checked)} />
+            Full 3D objects, seen from all sides (Hunyuan3D in ComfyUI, about 1 min per object)
+          </label>
         </div>
       )}
 

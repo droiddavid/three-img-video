@@ -119,7 +119,7 @@ class ComfyUIService:
         saved: list[Path] = []
         async with self._client(120) as c:
             for node_out in history.get("outputs", {}).values():
-                for kind in ("images", "gifs", "videos"):
+                for kind in ("images", "gifs", "videos", "3d"):
                     for f in node_out.get(kind, []):
                         r = await c.get("/view", params={"filename": f["filename"], "subfolder": f.get("subfolder", ""), "type": f.get("type", "output")})
                         r.raise_for_status()
@@ -146,6 +146,65 @@ class ComfyUIService:
         if len(spec) > 1 and isinstance(spec[1], dict):
             return spec[1].get("options", [])
         return []
+
+    async def node_info(self, class_type: str) -> dict | None:
+        """The node's input spec from /object_info, or None if ComfyUI doesn't have it."""
+        try:
+            async with self._client(15) as c:
+                r = await c.get(f"/object_info/{class_type}")
+        except httpx.HTTPError:
+            return None
+        if r.status_code != 200:
+            return None
+        return r.json().get(class_type)
+
+    async def depth_map(self, image: Path, dest_dir: Path) -> Path | None:
+        """Monocular depth of an image (bright = near) using whatever depth preprocessor ComfyUI has, else None."""
+        for node in ("DepthAnythingV2Preprocessor", "DepthAnythingPreprocessor", "Zoe-DepthMapPreprocessor",
+                     "MiDaS-DepthMapPreprocessor"):
+            info = await self.node_info(node)
+            if not info:
+                continue
+            inputs: dict[str, Any] = {}
+            for section in ("required", "optional"):
+                for name, spec in (info.get("input", {}).get(section) or {}).items():
+                    kind = spec[0] if spec else None
+                    opts = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+                    if kind == "IMAGE":
+                        inputs[name] = ["1", 0]
+                    elif isinstance(kind, list) and kind:
+                        small = [k for k in kind if "vits" in str(k) or "small" in str(k).lower()]
+                        inputs[name] = (small or kind)[0]
+                    elif kind == "COMBO" and opts.get("options"):
+                        inputs[name] = opts["options"][0]
+                    elif name == "resolution":
+                        inputs[name] = 512
+                    elif "default" in opts:
+                        inputs[name] = opts["default"]
+            name = await self.upload_image(image)
+            wf = {
+                "1": {"class_type": "LoadImage", "inputs": {"image": name}},
+                "2": {"class_type": node, "inputs": inputs},
+                "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0], "filename_prefix": "three_img_video/depth"}},
+            }
+            out = await self.run_workflow(wf, dest_dir)
+            return out[0] if out else None
+        return None
+
+    async def free_memory(self) -> None:
+        """Ask ComfyUI to unload its models so another GPU job has room. Errors are ignored."""
+        try:
+            async with self._client(30) as c:
+                await c.post("/free", json={"unload_models": True, "free_memory": True})
+        except httpx.HTTPError:
+            pass
+
+    async def interrupt(self) -> None:
+        try:
+            async with self._client(15) as c:
+                await c.post("/interrupt")
+        except httpx.HTTPError:
+            pass
 
     async def has_node(self, class_type: str) -> bool:
         try:

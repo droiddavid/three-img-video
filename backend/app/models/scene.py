@@ -20,9 +20,15 @@ ObjectKind = Literal[
     "castle", "keep", "tower", "castle_wall", "gatehouse", "house",
     # primitives
     "box", "sphere", "cylinder", "cone", "torus", "plane",
+    # measured from a photo (photo-to-3D): a mesh file, not designed by the language model
+    "mesh",
 ]
 
 OBJECT_KINDS: tuple[str, ...] = ObjectKind.__args__  # type: ignore[attr-defined]
+# Kinds the language model may use (meshes only come from photo-to-3D).
+DESIGN_KINDS: tuple[str, ...] = tuple(k for k in OBJECT_KINDS if k != "mesh")
+
+MATERIALS = ("matte", "glossy", "metal", "glass", "emissive", "fabric", "wood", "stone", "plastic", "water")
 
 Vec3 = list[float]
 
@@ -47,9 +53,28 @@ class SceneObject(BaseModel):
     group: str | None = None  # logical group, e.g. "castle" or "jungle" (scene hierarchy; actors can target groups later)
     on: str | None = None  # id of a terrain object: position y is then height above that terrain's surface
     attach: str | None = None  # "wall" or "ceiling" to hang it there; otherwise gravity: it rests on what is beneath it
+    material: str | None = None  # surface: matte | glossy | metal | glass | emissive | fabric | wood | stone | plastic | water
+    repeat_count: int | None = None  # build this object N times in a row (rows of plants, chairs, lights, columns...)
+    repeat_step: Vec3 | None = None  # offset between copies, in meters, in the object's own axes
     count: int | None = None  # forest: number of trees; castle: number of towers
     style: str | None = None  # variant, e.g. tree "palm" / terrain "mountain" / tower "conical"
     seed: int | None = None  # varies procedural detail
+    mesh_url: str | None = None  # kind "mesh": binary mesh (see photo3d) relative to the object's bottom-centre
+    texture_url: str | None = None  # kind "mesh": photo crop the mesh's UVs point into
+    mesh_info: dict | None = None  # kind "mesh": vertex/index counts and which attributes the file holds
+
+    @field_validator("repeat_count", mode="before")
+    @classmethod
+    def _rep(cls, v):
+        try:
+            return max(1, min(60, int(v))) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @field_validator("repeat_step", mode="before")
+    @classmethod
+    def _step(cls, v):
+        return None if v is None else _vec3(v, [0.0, 0.0, 0.0])
 
     @field_validator("count", mode="before")
     @classmethod
@@ -59,7 +84,7 @@ class SceneObject(BaseModel):
         except (TypeError, ValueError):
             return None
 
-    @field_validator("style", "group", "on", "attach", mode="before")
+    @field_validator("style", "group", "on", "attach", "material", mode="before")
     @classmethod
     def _str(cls, v):
         if v is None:
@@ -99,6 +124,15 @@ class SceneLight(BaseModel):
 class SceneCamera(BaseModel):
     position: Vec3 = Field(default_factory=lambda: [6.0, 5.0, 8.0])
     target: Vec3 = Field(default_factory=lambda: [0.0, 1.0, 0.0])
+    fov: float = 50.0  # vertical field of view in degrees (a phone/24mm wide shot ~ 65-75, normal ~ 45-50)
+
+    @field_validator("fov", mode="before")
+    @classmethod
+    def _fov(cls, v):
+        try:
+            return max(15.0, min(110.0, float(v)))
+        except (TypeError, ValueError):
+            return 50.0
 
     @field_validator("position", "target", mode="before")
     @classmethod
@@ -136,7 +170,7 @@ def ollama_json_schema() -> dict:
             "fog": {"type": "number"},
             "camera": {
                 "type": "object",
-                "properties": {"position": vec3, "target": vec3},
+                "properties": {"position": vec3, "target": vec3, "fov": {"type": "number"}},
                 "required": ["position", "target"],
             },
             "lights": {
@@ -158,7 +192,7 @@ def ollama_json_schema() -> dict:
                     "type": "object",
                     "properties": {
                         "id": {"type": "string"},
-                        "kind": {"type": "string", "enum": list(OBJECT_KINDS)},
+                        "kind": {"type": "string", "enum": list(DESIGN_KINDS)},
                         "label": {"type": "string"},
                         "position": vec3,
                         "rotation": vec3,
@@ -169,6 +203,9 @@ def ollama_json_schema() -> dict:
                         "group": {"type": "string"},
                         "on": {"type": "string"},
                         "attach": {"type": "string", "enum": ["none", "wall", "ceiling"]},
+                        "material": {"type": "string", "enum": list(MATERIALS)},
+                        "repeat_count": {"type": "integer"},
+                        "repeat_step": vec3,
                         "count": {"type": "integer"},
                         "style": {"type": "string"},
                     },

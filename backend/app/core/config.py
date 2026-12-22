@@ -29,6 +29,16 @@ class Settings(BaseSettings):
     comfyui_url: str = "http://127.0.0.1:8000"  # ComfyUI Desktop default; the portable/git install uses 8188
     comfyui_timeout_s: float = 1800.0  # first H3 run loads ~40 GB of models
 
+    # Photo -> 3D (MoGe-2 + Grounding DINO + SAM 2, run by app/workers/photo3d_worker.py).
+    # A Python with PyTorch + CUDA. Empty = ComfyUI Desktop's own (~/Documents/ComfyUI/.venv), which has everything.
+    vision_python: str = ""
+    photo3d_moge_model: str = "Ruicheng/moge-2-vitl-normal"
+    photo3d_detector: str = "IDEA-Research/grounding-dino-tiny"
+    photo3d_segmenter: str = "facebook/sam2.1-hiera-small"
+    photo3d_max_side: int = 1024  # photo size MoGe measures (long side, pixels)
+    photo3d_mesh_side: int = 400  # mesh grid resolution (long side); 400 = ~120k triangles
+    photo3d_worker_minutes: float = 30.0
+
     # MiniMax (image -> video). Set MINIMAX_VIDEO_MODEL to the H3 model id once it is on your account.
     minimax_api_key: str = ""
     minimax_base_url: str = "https://api.minimax.io"
@@ -58,6 +68,10 @@ class Settings(BaseSettings):
     @property
     def scenes_dir(self) -> Path:
         return self._sub("scenes")
+
+    @property
+    def photo3d_dir(self) -> Path:
+        return self._sub("photo3d")
 
     def _sub(self, name: str) -> Path:
         p = Path(self.storage_dir).resolve() / name

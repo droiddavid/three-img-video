@@ -1,5 +1,5 @@
 import axios, { AxiosError } from 'axios';
-import type { SceneRecord, SceneSpec } from '../types/scene';
+import type { RefineRound, SceneRecord, SceneSpec } from '../types/scene';
 
 const http = axios.create({ baseURL: '/api' });
 
@@ -88,6 +88,24 @@ export interface PhotorealRequest {
   seed?: number | null;
 }
 
+export interface JobProgress {
+  phase: string;
+  step?: string;
+  detail?: string;
+  pct?: number | null;
+  tokens?: number;
+  thinking_tokens?: number;
+  elapsed_s?: number;
+  tok_per_s?: number;
+  gpu_pct?: number | null;
+}
+
+/** True when the request ended because the user pressed Stop. */
+export function wasStopped(e: unknown): boolean {
+  const ax = e as AxiosError;
+  return ax?.code === 'ERR_CANCELED' || ax?.response?.status === 409;
+}
+
 /** Pull FastAPI's {"detail": "..."} out of an error. */
 export function errorText(e: unknown): string {
   const ax = e as AxiosError<{ detail?: unknown }>;
@@ -102,7 +120,7 @@ export const api = {
   health: () => http.get<{ status: string }>('/health').then((r) => r.data),
   status: () => http.get<Status>('/status').then((r) => r.data),
 
-  generateScene: (args: { prompt: string; instructions: string; model: string; images: File[]; currentScene?: SceneSpec | null; jobId?: string }) => {
+  generateScene: (args: { prompt: string; instructions: string; model: string; images: File[]; currentScene?: SceneSpec | null; jobId?: string; signal?: AbortSignal }) => {
     const form = new FormData();
     form.append('prompt', args.prompt);
     form.append('instructions', args.instructions);
@@ -110,11 +128,48 @@ export const api = {
     if (args.currentScene) form.append('current_scene', JSON.stringify(args.currentScene));
     if (args.jobId) form.append('job_id', args.jobId);
     args.images.forEach((f) => form.append('images', f, f.name));
-    return http.post<SceneRecord>('/scenes/generate', form, { timeout: 65 * 60_000 }).then((r) => r.data);
+    return http.post<SceneRecord>('/scenes/generate', form, { timeout: 65 * 60_000, signal: args.signal }).then((r) => r.data);
   },
 
-  sceneProgress: (jobId: string) =>
-    http.get<{ phase: string; tokens?: number; thinking_tokens?: number; elapsed_s?: number; tok_per_s?: number; gpu_pct?: number | null; step?: string }>(`/scenes/progress/${jobId}`).then((r) => r.data),
+  sceneProgress: (jobId: string) => http.get<JobProgress>(`/jobs/${jobId}`).then((r) => r.data),
+
+  /** Stop a running job (scene build, check & correct round, photo to 3D) right away. */
+  cancelJob: (jobId: string) => http.post<{ stopped: boolean }>(`/jobs/${jobId}/cancel`).then((r) => r.data),
+
+  /** Photo -> 3D measured from the photo (MoGe-2 + Grounding DINO + SAM 2, optional Hunyuan3D objects). */
+  photo3d: (args: { image: File; prompt: string; model: string; full3d: boolean; full3dMax?: number; jobId: string; signal?: AbortSignal }) => {
+    const form = new FormData();
+    form.append('image', args.image, args.image.name);
+    form.append('prompt', args.prompt);
+    form.append('model', args.model);
+    form.append('full3d', String(args.full3d));
+    form.append('full3d_max', String(args.full3dMax ?? 6));
+    form.append('job_id', args.jobId);
+    return http.post<SceneRecord>('/photo3d', form, { timeout: 90 * 60_000, signal: args.signal }).then((r) => r.data);
+  },
+
+  photo3dCheck: () => http.get<Record<string, unknown>>('/photo3d/check', { timeout: 120_000 }).then((r) => r.data),
+
+  /** One check-and-correct round: compare a render with the target image; with edit, also get the corrected scene. */
+  refine: (args: {
+    scene: SceneSpec; target: File; render: Blob; renderDepth?: Blob | null; prompt: string; instructions: string;
+    imageDescription: string; model: string; round: number; edit: boolean; targetScore?: number; jobId?: string; signal?: AbortSignal;
+  }) => {
+    const form = new FormData();
+    form.append('scene', JSON.stringify(args.scene));
+    form.append('target', args.target, args.target.name);
+    form.append('render', args.render, 'render.png');
+    if (args.renderDepth) form.append('render_depth', args.renderDepth, 'render_depth.png');
+    form.append('prompt', args.prompt);
+    form.append('instructions', args.instructions);
+    form.append('image_description', args.imageDescription);
+    form.append('model', args.model);
+    form.append('round_no', String(args.round));
+    form.append('edit', String(args.edit));
+    if (args.targetScore != null) form.append('target_score', String(args.targetScore));
+    if (args.jobId) form.append('job_id', args.jobId);
+    return http.post<RefineRound>('/scenes/refine', form, { timeout: 65 * 60_000, signal: args.signal }).then((r) => r.data);
+  },
 
   validate: (scene: SceneSpec) => http.post<SceneSpec>('/scenes/validate', scene).then((r) => r.data),
 

@@ -1,7 +1,7 @@
 import json
 
 from app.core.config import settings
-from app.models.scene import OBJECT_KINDS
+from app.models.scene import DESIGN_KINDS
 
 _EXAMPLE = {
     "title": "Watchtower above a pine forest",
@@ -47,7 +47,7 @@ COORDINATES
 - size = [width along x, height along y, depth along z] BEFORE rotation. rotation = [x, y, z] in DEGREES (usually only y).
 - An object's front faces +z at rotation [0,0,0].
 
-OBJECT KINDS (use these exact strings): {", ".join(OBJECT_KINDS)}
+OBJECT KINDS (use these exact strings): {", ".join(DESIGN_KINDS)}
 
 The renderer has DETAILED procedural builders. Prefer them over primitives; one "castle" object becomes
 towers, crenellated walls, a gatehouse and a keep. Use primitives only for things no kind covers.
@@ -80,6 +80,10 @@ GENERAL
 - color is a hex string like "#8a5a44". secondary_color is optional.
 - group: a short name for the part of the scene the object belongs to ("castle", "jungle", "village", "living_room").
   Give every object a group. Later, actors will be placed into the scene and refer to objects by id and group.
+- material (optional): matte, glossy, metal, glass, emissive (glows: light strips, screens, lamps), fabric, wood, stone,
+  plastic, water. Use it so surfaces look like the real thing (glass windows, metal panels, glowing light strips).
+- repeat_count / repeat_step (optional): build the object N times, each copy offset by repeat_step meters in the object's
+  own axes. Use it for rows and grids: plants along a bed, chairs along a table, lights along a ceiling, columns, windows.
 - image_index (optional): 0-based index of an uploaded image to show as a texture on a picture, tv, rug or wall.
 
 RULES
@@ -97,6 +101,10 @@ RULES
   and one directional (~1.2), plus point lights for lamps if wanted.
 - background is the sky colour outdoors. fog: 0 indoors, 0.002-0.004 for distance haze, 0.006-0.01 for jungle mist.
 - Pick a camera that frames the whole scene the way a photographer would; target is the main subject.
+  camera.fov is the vertical field of view in degrees (wide interior / phone photo ~65-75, normal ~45-50, telephoto ~20-30).
+- With a reference image, the camera MUST reproduce the image's viewpoint: same eye height, direction and lens. If the
+  photo is taken standing inside a space (a corridor, a room, a street), the camera is INSIDE it at that height, looking
+  the same way, and everything visible in the photo is placed in front of the camera where it appears in the frame.
 
 EXAMPLE (outdoor) for "a stone watchtower on a hill above a pine forest, with a cottage":
 {json.dumps(_EXAMPLE)}
@@ -114,7 +122,9 @@ ELEMENTS: every distinct object or structure, one per line, most important first
   as hex codes, and its approximate real-world size in meters (width x height x depth).
 LAYOUT: where each element is relative to the others and to the viewer (foreground / middle / background, left / centre /
   right, on top of / behind / in front of), with approximate distances in meters.
-CAMERA: where the viewer stands (height above ground, distance to the main subject, looking up / level / down), lens (wide / normal / telephoto).
+CAMERA: where the viewer stands (inside or outside the space, height above the floor/ground in meters), which way they
+  look (level / up / down, and toward what), how far away the far end of the view is, and the lens as an approximate
+  vertical field of view in degrees (wide ~70, normal ~50, telephoto ~25).
 LIGHTING: sun direction and height, light colour, shadows, overall brightness and colour mood.
 
 Do not invent things that are not visible. If something is uncertain, say so briefly."""
@@ -148,3 +158,24 @@ def build_user_message(
             + json.dumps(current_scene, separators=(",", ":"))
         )
     return "\n\n".join(parts)
+
+
+CRITIC_PROMPT = """You compare two pictures. IMAGE 1 is the TARGET (a reference image). IMAGE 2 is a RENDER of a 3D scene
+that tries to reproduce it from the same camera. Judge how closely the render matches the target in: layout (where things
+are in the frame), shapes and proportions, what objects are present or missing, colours and materials, lighting, and camera
+viewpoint. Ignore that the render is simpler and less detailed; judge whether the same things are in the same places.
+
+Reply with JSON only:
+- score: 0-10 (0 = nothing in common, 5 = right kind of place but layout/objects clearly off, 8 = same layout and main
+  objects with small differences, 10 = same scene).
+- matches: what is already right (short phrases).
+- differences: the most important differences, biggest first, each concrete and located
+  (e.g. "left third: target has a large dark object close to the camera at waist height; render has nothing there",
+  "camera: target looks level from ~1.6 m; render looks down from high above").
+- actions: concrete fixes for the 3D scene, biggest first, as instructions an editor can apply
+  (add / remove / move / resize / recolour / change material / change lighting / move camera), with numbers where you can."""
+
+EDITOR_RULES = """You are editing a 3D scene so that its render matches the TARGET image more closely. You get the current
+scene JSON, the critic's comparison and the target image. Apply the critic's actions: add missing objects, remove wrong ones,
+move / resize / recolour them, set materials, adjust lights and the camera. Keep what already matches. Keep ids of objects
+you keep, so the scene stays stable. Reply with the COMPLETE updated scene JSON (all objects, not just the changes)."""

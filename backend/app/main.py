@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from app.api.routes import comfyui, health, media, minimax, ollama, scenes
+from app.api.routes import comfyui, health, jobs, media, minimax, ollama, photo3d, scenes
 from app.core.config import settings
 
 logging.basicConfig(level=logging.INFO)
@@ -18,7 +18,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-for router in (health.router, ollama.router, scenes.router, media.router, comfyui.router, minimax.router):
+for router in (health.router, ollama.router, scenes.router, media.router, comfyui.router, minimax.router, jobs.router, photo3d.router):
     app.include_router(router, prefix="/api")
 
 # Generated images and videos: /media/images/..., /media/videos/...

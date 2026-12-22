@@ -84,6 +84,38 @@ To change the backend port, edit `PORT` in `backend\.env` and the two URLs in `f
 
 `GET /api/status` reports what is reachable; the UI shows it as dots.
 
+## Photo to 3D (measured)
+
+"Build 3D from photo" (left panel, once a reference image is added) and "Photo → 3D (measured)" (Images tab)
+build the scene from the photo itself instead of asking the language model to design it:
+
+1. Ollama names the things in the photo (chair, table, bookshelf...), then is unloaded to free the GPU.
+2. **MoGe-2** (Microsoft, MIT) measures the photo: a 3D point in metres for every pixel and the camera's field of view.
+3. **Grounding DINO** finds each named thing and **SAM 2** cuts it out exactly.
+4. The floor, walls and ceiling are found as flat planes; the scene is turned upright (floor at y = 0).
+   Every object, and the room, becomes a mesh textured with its piece of the photo. Solid sheets are added
+   behind floor/walls/ceiling so there are no holes and actors have real surfaces.
+5. Optional **Full 3D objects**: each object's cut-out goes through **Hunyuan3D-2** in ComfyUI, is fitted to
+   the measured points and coloured from the photo, so it can be seen from all sides.
+
+It runs in a separate process with ComfyUI Desktop's own Python (`Documents\ComfyUI\.venv`), which already has
+PyTorch with CUDA, transformers and SAM 2, so nothing has to be installed in the backend's venv. If your ComfyUI
+lives elsewhere, set `VISION_PYTHON` in `backend\.env` to its `python.exe`.
+
+First run downloads the models from Hugging Face (about 2.5 GB, once): MoGe-2 ViT-L, Grounding DINO tiny,
+SAM 2.1 small. To download them ahead of time, or to check what your PC has:
+
+```
+"%USERPROFILE%\Documents\ComfyUI\.venv\Scripts\python.exe" backend\app\workers\photo3d_worker.py check --download
+```
+
+Full 3D objects need `hunyuan3d-dit-v2_fp16.safetensors` (4.6 GB) in `Documents\ComfyUI\models\checkpoints`
+(from huggingface.co/Comfy-Org/hunyuan3D_2.0_repackaged, folder split_files). About 6 GB of VRAM, roughly a
+minute per object.
+
+Every long job (Build scene, Check & correct, Photo to 3D) shows a status card with **Stop now**;
+Check & correct also has **Pause / Resume** (it holds at the next step).
+
 ## Tests
 ```
 cd %USERPROFILE%\develop\three-img-video\backend
