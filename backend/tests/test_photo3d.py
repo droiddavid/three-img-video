@@ -97,7 +97,7 @@ def test_mesh_kind_is_not_offered_to_the_language_model():
 
 
 def test_inpaint_room_composites(tmp_path):
-    """ComfyUI's painting replaces only the masked part; the rest of room.jpg stays the full-resolution photo."""
+    """ComfyUI's painting replaces only the masked part; the rest of room.jpg stays as it was (the photo)."""
     import asyncio
 
     from PIL import Image
@@ -107,11 +107,11 @@ def test_inpaint_room_composites(tmp_path):
     work = tmp_path
     (work / "work").mkdir()
     (work / "mesh").mkdir()
-    Image.new("RGB", (64, 48), (200, 0, 0)).save(work / "work" / "image.png")
-    mask = Image.new("L", (64, 48), 0)
-    mask.paste(255, (20, 10, 40, 30))
+    Image.new("RGB", (128, 96), (200, 0, 0)).save(work / "work" / "room_in.png")
+    mask = Image.new("L", (128, 96), 0)
+    mask.paste(255, (40, 20, 80, 60))
     mask.save(work / "work" / "inpaint_mask.png")
-    Image.new("RGB", (128, 96), (200, 0, 0)).save(work / "input.png")
+    Image.new("RGB", (256, 192), (200, 0, 0)).save(work / "mesh" / "room.jpg")
     seen = {}
 
     class FakeComfy:
@@ -119,7 +119,8 @@ def test_inpaint_room_composites(tmp_path):
             return ["sdpose_wholebody.safetensors", "v1-5-pruned.safetensors", "juggernautXL_v9.safetensors"]
 
         async def upload_image(self, path):
-            seen["alpha"] = Image.open(path).getchannel("A").getpixel((30, 20))
+            im = Image.open(path)
+            seen["alpha"] = im.getchannel("A").getpixel((im.size[0] // 2, im.size[1] // 2))
             return "x.png"
 
         async def queue_prompt(self, wf):
@@ -131,12 +132,27 @@ def test_inpaint_room_composites(tmp_path):
 
         async def download_outputs(self, hist, dest):
             out = dest / "out.png"
-            Image.new("RGB", (64, 48), (0, 0, 200)).save(out)
+            Image.new("RGB", (128, 96), (0, 0, 200)).save(out)
             return [out]
 
-    ck = asyncio.run(p3d.inpaint_room(FakeComfy(), work, "a living room", work / "input.png"))
+    ck = asyncio.run(p3d.inpaint_room(FakeComfy(), work, "a living room"))
     assert ck == seen["ckpt"] == "juggernautXL_v9.safetensors"
     assert seen["alpha"] == 0  # transparent = paint here
     room = Image.open(work / "mesh" / "room.jpg")
-    assert room.size == (128, 96)
-    assert room.getpixel((60, 40))[2] > 150 and room.getpixel((5, 5))[0] > 150
+    assert room.size == (256, 192)
+    assert room.getpixel((120, 80))[2] > 150 and room.getpixel((10, 10))[0] > 150
+
+
+def test_full3d_choice_and_bad_fits():
+    from app.services import photo3d_service as p3d
+
+    sofa = {"group": "objects", "label": "sofa", "position": [0, 0, -3], "size": [2, 0.8, 0.9]}
+    assert p3d.full3d_candidate(sofa)
+    assert not p3d.full3d_candidate({**sofa, "label": "window"})
+    assert not p3d.full3d_candidate({**sofa, "label": "pendant light"})
+    assert not p3d.full3d_candidate({**sofa, "position": [0, 1.9, -3]})  # hangs from the ceiling
+    assert not p3d.full3d_candidate({**sofa, "group": "room"})
+    assert p3d.full3d_candidate({**sofa, "label": "cart"})
+    assert p3d.bad_fit({"overlap": 0.3, "fit_error_m": 0.01}, sofa)
+    assert p3d.bad_fit({"overlap": 0.0, "fit_error_m": 0.5}, sofa)
+    assert not p3d.bad_fit({"overlap": 0.02, "fit_error_m": 0.03}, sofa)

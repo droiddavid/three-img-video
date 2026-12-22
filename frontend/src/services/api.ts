@@ -1,3 +1,4 @@
+import type { Script } from '../director/types';
 import axios, { AxiosError } from 'axios';
 import type { RefineRound, SceneRecord, SceneSpec } from '../types/scene';
 
@@ -116,6 +117,15 @@ export function errorText(e: unknown): string {
   return ax?.message ?? String(e);
 }
 
+export interface DirectorVideoOptions {
+  online: boolean;
+  available?: boolean;
+  unet?: string | null;
+  controlnet_patch?: string | null;
+  controlnet_node?: boolean;
+  load_video_node?: boolean;
+}
+
 export const api = {
   health: () => http.get<{ status: string }>('/health').then((r) => r.data),
   status: () => http.get<Status>('/status').then((r) => r.data),
@@ -210,4 +220,42 @@ export const api = {
 
   comfyuiRun: (workflow: unknown, imageName: string | null, prompt: string) =>
     http.post<{ outputs: MediaFile[] }>('/comfyui/run', { workflow, image_name: imageName, prompt }, { timeout: 20 * 60_000 }).then((r) => r.data),
+
+  // ------------------------------------------------------------------ director
+  directorPlan: (args: { instructions: string; objects: unknown[]; floor: unknown; camera: unknown; current?: Script | null; model?: string; maxSeconds?: number; jobId: string; signal?: AbortSignal }) =>
+    http.post<{ script: Script; elapsed_s: number }>('/director/plan', {
+      instructions: args.instructions, objects: args.objects, floor: args.floor, camera: args.camera,
+      current: args.current ?? null, model: args.model || null, max_seconds: args.maxSeconds ?? 15, job_id: args.jobId,
+    }, { timeout: 30 * 60_000, signal: args.signal }).then((r) => r.data),
+  directorSaveScript: (sceneId: string, script: Script) => http.put(`/director/scripts/${sceneId}`, script).then((r) => r.data),
+  directorLoadScript: (sceneId: string) => http.get<Script>(`/director/scripts/${sceneId}`).then((r) => r.data),
+  directorNewRecording: (script: Script, fps: number, width: number, height: number) => {
+    const form = new FormData();
+    form.append('script', JSON.stringify(script));
+    form.append('fps', String(fps));
+    form.append('width', String(width));
+    form.append('height', String(height));
+    return http.post<{ id: string }>('/director/recordings', form).then((r) => r.data);
+  },
+  directorAddFrames: (id: string, kind: string, first: number, frames: Blob[]) => {
+    const form = new FormData();
+    form.append('kind', kind);
+    form.append('first', String(first));
+    frames.forEach((f, i) => form.append('frames', f, `${first + i}.jpg`));
+    return http.post(`/director/recordings/${id}/frames`, form, { timeout: 120_000 }).then((r) => r.data);
+  },
+  directorFinish: (id: string) =>
+    http.post<{ id: string; videos: Record<string, string>; frames: number; fps: number }>(`/director/recordings/${id}/finish`, null, { timeout: 10 * 60_000 }).then((r) => r.data),
+  directorVideoOptions: () => http.get<DirectorVideoOptions>('/director/video/options', { timeout: 60_000 }).then((r) => r.data),
+  directorVideo: (args: { recordingId: string; reference: Blob; prompt: string; control: 'depth' | 'pose'; strength: number; jobId: string; signal?: AbortSignal }) => {
+    const form = new FormData();
+    form.append('recording_id', args.recordingId);
+    form.append('reference', args.reference, 'reference.png');
+    form.append('prompt', args.prompt);
+    form.append('control', args.control);
+    form.append('strength', String(args.strength));
+    form.append('job_id', args.jobId);
+    return http.post<{ url: string; frames: number; width: number; height: number; control: string; prompt: string; elapsed_s: number }>(
+      '/director/video', form, { timeout: 6 * 60 * 60_000, signal: args.signal }).then((r) => r.data);
+  },
 };

@@ -109,7 +109,7 @@ async def photo_to_3d(
         if (await comfy.status())["online"]:
             prog("painting the room behind the furniture (ComfyUI)", 5 + (65 if full3d else 90) - 4)
             try:
-                if not await p3d.inpaint_room(comfy, work, prompt, src):
+                if not await p3d.inpaint_room(comfy, work, prompt):
                     notes.append("No checkpoint for painting the room behind the furniture; used a quick fill.")
             except (p3d.Photo3DError, ComfyUIError, httpx.HTTPError, OSError) as e:
                 notes.append(f"Painting the room behind the furniture failed ({e}); used a quick fill.")
@@ -120,7 +120,7 @@ async def photo_to_3d(
         upgraded: list[dict] = []
         if full3d:
             ckpt = await p3d.hunyuan_checkpoint(comfy)
-            things = sorted((o for o in res["objects"] if o["group"] == "objects"), key=lambda o: -o.get("pixels", 0))
+            things = sorted((o for o in res["objects"] if p3d.full3d_candidate(o)), key=lambda o: -o.get("pixels", 0))
             things = things[:max(0, min(20, full3d_max))]
             if not ckpt:
                 notes.append("Full 3D objects need the Hunyuan3D-2 model in ComfyUI (models/checkpoints/"
@@ -131,6 +131,10 @@ async def photo_to_3d(
                     fit = await p3d.full3d_object(comfy, work, o["id"], ckpt, job, lambda ev: None)
                 except (p3d.Photo3DError, ComfyUIError) as e:
                     notes.append(f"Full 3D for {o['id']} failed: {e}")
+                    continue
+                bad = p3d.bad_fit(fit, o)
+                if bad:
+                    notes.append(f"Kept the photo mesh for {o['id']}: the full 3D model {bad}.")
                     continue
                 o["photo_mesh_url"], o["photo_texture_url"] = o["mesh_url"], o["texture_url"]
                 o.update(mesh_url=fit["mesh_url"], mesh_info=fit["mesh_info"], texture_url=None,

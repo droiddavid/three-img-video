@@ -70,6 +70,10 @@ class Settings(BaseSettings):
         return self._sub("scenes")
 
     @property
+    def director_dir(self) -> Path:
+        return self._sub("director")
+
+    @property
     def photo3d_dir(self) -> Path:
         return self._sub("photo3d")
 

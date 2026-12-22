@@ -249,3 +249,71 @@ def inpaint_workflow(image_name: str, checkpoint: str, prompt: str, negative: st
         "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["1", 2]}},
         "8": {"class_type": "SaveImage", "inputs": {"images": ["7", 0], "filename_prefix": "three_img_video/room_inpaint"}},
     }
+
+
+def h3_control_length(frames: int) -> int:
+    """MiniMax H3 makes 5 + 17k frames (up to 362, about 15 s at 24 fps); the nearest such length not longer
+    than frames (at least 5)."""
+    frames = min(int(frames), 362)
+    return max(5, frames - ((frames - 5) % 17)) if frames >= 5 else 5
+
+
+def h3_control_video_workflow(
+    *,
+    reference_name: str,
+    control_video_name: str,
+    prompt: str,
+    width: int,
+    height: int,
+    length: int,
+    unet: str,
+    clip: str,
+    video_vae: str,
+    audio_vae: str | None,
+    turbo_lora: str | None,
+    controlnet_patch: str,
+    strength: float = 1.0,
+    end_percent: float = 1.0,
+    steps: int | None = None,
+    seed: int | None = None,
+    fps: float = 24.0,
+) -> dict:
+    """Local MiniMax H3 'paints over' a rendered animation: the control video (depth or pose, from the three.js
+    stage) fixes where every person is and how they move; the reference image (the scene's photo) gives the look.
+    Nodes: ModelPatchLoader + MiniMaxH3FunControlNetApply (ComfyUI's MiniMax H3 Fun ControlNet Union)."""
+    seed = random.randint(0, 2**48) if seed is None else seed
+    steps = steps or (4 if turbo_lora else 20)
+    length = h3_control_length(length)
+    base = ["3", 0] if turbo_lora else ["2", 0]
+    wf: dict = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": reference_name}},
+        "2": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
+        "4": {"class_type": "CLIPLoader", "inputs": {"clip_name": clip, "type": "minimax", "device": "default"}},
+        "5": {"class_type": "VAELoader", "inputs": {"vae_name": video_vae}},
+        "20": {"class_type": "ModelPatchLoader", "inputs": {"name": controlnet_patch}},
+        "21": {"class_type": "VHS_LoadVideo", "inputs": {
+            "video": control_video_name, "force_rate": fps, "custom_width": width, "custom_height": height,
+            "frame_load_cap": length, "skip_first_frames": 0, "select_every_nth": 1}},
+        "22": {"class_type": "MiniMaxH3FunControlNetApply", "inputs": {
+            "model": base, "model_patch": ["20", 0], "vae": ["5", 0], "strength": strength,
+            "start_percent": 0.0, "end_percent": end_percent, "control_video": ["21", 0]}},
+        "7": {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": {
+            "clip": ["4", 0], "vae": ["5", 0], "prompt": prompt, "width": width, "height": height,
+            "length": length, "ref_image_size": "match", "ref_images.ref_image_0": ["1", 0]}},
+        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
+        "9": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "10": {"class_type": "BasicScheduler", "inputs": {"model": ["22", 0], "scheduler": "simple", "steps": steps, "denoise": 1.0}},
+        "11": {"class_type": "BasicGuider", "inputs": {"model": ["22", 0], "conditioning": ["7", 0]}},
+        "12": {"class_type": "SamplerCustomAdvanced", "inputs": {
+            "noise": ["9", 0], "guider": ["11", 0], "sampler": ["8", 0], "sigmas": ["10", 0], "latent_image": ["7", 1]}},
+        "13": {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["5", 0]}},
+        "23": {"class_type": "VHS_VideoCombine", "inputs": {
+            "images": ["13", 0], "frame_rate": fps, "loop_count": 0, "filename_prefix": "three_img_video/director",
+            "format": "video/h264-mp4", "pingpong": False, "save_output": True}},
+    }
+    if turbo_lora:
+        wf["3"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["2", 0], "lora_name": turbo_lora, "strength_model": 1.0}}
+    if audio_vae:
+        wf["6"] = {"class_type": "VAELoader", "inputs": {"vae_name": audio_vae}}
+        wf["7"]["inputs"]["audio_vae"] = ["6", 0]
+    return wf

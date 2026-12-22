@@ -628,6 +628,7 @@ def build_scene(args) -> dict:
                 wp = wp[rng.choice(len(wp), 20000, replace=False)]
             np.save(out_dir / "work" / f"{name}_points.npy", wp.astype(np.float32))
             save_cutout(original, pix, out_dir / "work" / f"{name}_cutout.png")
+            Image.fromarray((pix * 255).astype(np.uint8)).save(out_dir / "work" / f"{name}_mask.png")
 
     # --- the room: the photo with the objects painted out, on flat floor/wall/ceiling sheets
     step("painting the room behind the objects", 75)
@@ -673,39 +674,68 @@ def save_cutout(original: Image.Image, mask: np.ndarray, path: Path) -> None:
     canvas.resize((518, 518), Image.LANCZOS).save(path)
 
 
+PAD = 0.5  # room.jpg reaches this far past each edge of the photo (as a share of its width/height)
+
+
 def room_texture(original: Image.Image, image: np.ndarray, hide: np.ndarray, out_dir: Path) -> None:
-    """mesh/room.jpg: the photo with the objects painted out, so the floor and walls behind furniture are not holes.
-    This quick fill (OpenCV) is replaced by a better one from ComfyUI when it is running (see the backend).
-    Also saves work/inpaint_mask.png (white = painted out)."""
+    """mesh/room.jpg: the photo with the objects painted out, extended past its edges, so floor and walls behind
+    furniture or outside the photo's view are not holes or stretched edge pixels. This quick fill (OpenCV, mirrored
+    edges) is replaced by a better painting from ComfyUI when it runs (see the backend).
+    Also saves work/room_in.png and work/inpaint_mask.png (white = to paint), both with the margin."""
     from PIL import ImageFilter
 
     h, w = hide.shape
+    ph, pw = round(h * PAD), round(w * PAD)
     grow = max(2, round(max(w, h) / 150))
-    mask = Image.fromarray((hide * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(2 * grow + 1))
-    mask.save(out_dir / "work" / "inpaint_mask.png")
-    m = np.asarray(mask) > 127
+    obj = np.asarray(Image.fromarray((hide * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(2 * grow + 1))) > 127
     try:
         import cv2
 
-        filled = cv2.inpaint(np.ascontiguousarray(image), m.astype(np.uint8), 7, cv2.INPAINT_TELEA)
+        filled = cv2.inpaint(np.ascontiguousarray(image), obj.astype(np.uint8), 7, cv2.INPAINT_TELEA)
     except Exception:  # no OpenCV: blurred surroundings
         filled = image.copy()
-        if (~m).any():
-            filled[m] = np.median(image[~m], axis=0).astype(np.uint8)
+        if (~obj).any():
+            filled[obj] = np.median(image[~obj], axis=0).astype(np.uint8)
         filled = np.asarray(Image.fromarray(filled).filter(ImageFilter.GaussianBlur(grow * 3)))
-    composite_room(original, Image.fromarray(filled), mask, out_dir / "mesh" / "room.jpg")
+    # margin: mirrored and blurred (a rough guess that ComfyUI paints over properly)
+    big = np.pad(filled, ((ph, ph), (pw, pw), (0, 0)), mode="reflect")
+    blur = np.asarray(Image.fromarray(big).filter(ImageFilter.GaussianBlur(max(4, w / 40))))
+    margin = np.ones(big.shape[:2], bool)
+    margin[ph:ph + h, pw:pw + w] = False
+    big = np.where(margin[..., None], blur, big)
+    mask = margin.copy()
+    mask[ph:ph + h, pw:pw + w] = obj
+    Image.fromarray(big).save(out_dir / "work" / "room_in.png")
+    Image.fromarray((mask * 255).astype(np.uint8)).save(out_dir / "work" / "inpaint_mask.png")
+    composite_room(original, Image.fromarray(big), out_dir / "mesh" / "room.jpg", Image.fromarray((obj * 255).astype(np.uint8)))
 
 
-def composite_room(original: Image.Image, filled: Image.Image, mask: Image.Image, path: Path, side: int = 4096) -> None:
-    """Full-resolution photo where it is visible, the painted-out version where objects were."""
+def composite_room(original: Image.Image, filled: Image.Image, path: Path, obj: Image.Image | None = None,
+                   side: int = 4096) -> None:
+    """room.jpg: the painted, extended picture (filled, with the margin) at full resolution, with the photo itself
+    pasted back wherever it is visible, i.e. everywhere except the painted-out objects (obj, white = object)."""
     from PIL import ImageFilter
 
     w0, h0 = original.size
-    cs = min(1.0, side / max(w0, h0))
-    size = (max(1, round(w0 * cs)), max(1, round(h0 * cs)))
-    base = original.convert("RGB").resize(size, Image.LANCZOS) if cs < 1 else original.convert("RGB")
-    m = mask.convert("L").resize(size, Image.BILINEAR).filter(ImageFilter.GaussianBlur(max(1, size[0] / 600)))
-    Image.composite(filled.convert("RGB").resize(size, Image.LANCZOS), base, m).save(path, quality=90)
+    W, H = round(w0 * (1 + 2 * PAD)), round(h0 * (1 + 2 * PAD))
+    cs = min(1.0, side / max(W, H))
+    size = (max(1, round(W * cs)), max(1, round(H * cs)))
+    out = filled.convert("RGB").resize(size, Image.LANCZOS)
+    pw, ph = round(w0 * PAD * cs), round(h0 * PAD * cs)
+    inner = (size[0] - 2 * pw, size[1] - 2 * ph)
+    photo = original.convert("RGB").resize(inner, Image.LANCZOS)
+    keep = Image.new("L", inner, 255)
+    if obj is not None:
+        keep = obj.convert("L").resize(inner, Image.BILINEAR).point(lambda x: 255 - x)
+        keep = keep.filter(ImageFilter.GaussianBlur(max(1, inner[0] / 600)))
+    out.paste(photo, (pw, ph), keep)
+    out.save(path, quality=90)
+
+
+def room_uv(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Photo coordinates (0..1 inside the photo) -> room.jpg texture coordinates (which has a margin)."""
+    s = 1 + 2 * PAD
+    return np.stack([np.clip((u + PAD) / s, 0.0005, 0.9995), 1.0 - np.clip((v + PAD) / s, 0.0005, 0.9995)], 1)
 
 
 def room_sheets(structure: list[dict], world: np.ndarray, valid: np.ndarray, depth: np.ndarray, label_map: np.ndarray,
@@ -778,7 +808,12 @@ def room_sheets(structure: list[dict], world: np.ndarray, valid: np.ndarray, dep
         seen = (cam[:, 2] > 0.05) & (u >= 0) & (u < 1) & (v >= 0) & (v < 1)
         pi = np.clip((v * h).astype(int), 0, h - 1)
         pj = np.clip((u * w).astype(int), 0, w - 1)
-        beyond = seen & (depth[pi, pj] > cam[:, 2] * 1.08 + 0.1)
+        # only walls open up, and only where the photo shows what lies outside (not an object, not the room):
+        # depth on ceilings, lights and glossy floors is too unreliable to cut holes from
+        lab_px = label_map[pi, pj]
+        outside_px = (lab_px == 0) | (lab_px > n_obj + len(structure))
+        beyond = (seen & (depth[pi, pj] > cam[:, 2] * 1.08 + 0.1) & outside_px) if s["label"] == "wall" \
+            else np.zeros(len(flat), bool)
         ok &= ~beyond
         ok = ok.reshape(gh, gw)
         sel = ok[:-1, :-1] & ok[:-1, 1:] & ok[1:, :-1] & ok[1:, 1:]
@@ -789,7 +824,7 @@ def room_sheets(structure: list[dict], world: np.ndarray, valid: np.ndarray, dep
         tri = np.concatenate([np.stack([q00[sel], q10[sel], q01[sel]], 1), np.stack([q01[sel], q10[sel], q11[sel]], 1)])
         used, inv = np.unique(tri.ravel(), return_inverse=True)
         p = flat[used]
-        uv = np.stack([np.clip(u[used], 0.0005, 0.9995), 1.0 - np.clip(v[used], 0.0005, 0.9995)], 1)
+        uv = room_uv(u[used], v[used])
         plo, phi = p.min(0), p.max(0)
         origin = np.array([(plo[0] + phi[0]) / 2, plo[1], (plo[2] + phi[2]) / 2])
         name = s["id"]
@@ -814,14 +849,14 @@ def room_sheets(structure: list[dict], world: np.ndarray, valid: np.ndarray, dep
         out_px[valid] = behind
         if out_px.sum() > 0.01 * valid.size:
             zf = float(np.percentile(depth[out_px], 90)) * 1.03
-            uu = np.array([0.0, 1.0, 1.0, 0.0])
-            vv = np.array([1.0, 1.0, 0.0, 0.0])
+            uu = np.array([-PAD, 1 + PAD, 1 + PAD, -PAD])
+            vv = np.array([1 + PAD, 1 + PAD, -PAD, -PAD])
             camp = np.stack([(uu - cx) / fx * zf, (vv - cy) / fy * zf, np.full(4, zf)], 1)
             p = camp @ rot.T + off
             plo, phi = p.min(0), p.max(0)
             origin = np.array([(plo[0] + phi[0]) / 2, plo[1], (plo[2] + phi[2]) / 2])
             info = write_mesh(out_dir / "mesh" / "outside_view.bin", p - origin, np.array([0, 1, 2, 0, 2, 3], np.uint32),
-                              uv=np.stack([uu, 1.0 - vv], 1))
+                              uv=room_uv(uu, vv))
             colour = np.median(image[out_px], axis=0)
             res.append({"id": "outside_view", "label": "background", "group": "room", "kind": "mesh",
                         "position": origin.round(4).tolist(), "rotation": [0, 0, 0],
@@ -901,9 +936,37 @@ def cmd_fit(args) -> dict:
     err, ry, t = best
     wv = vs @ ry.T + t
 
+    # Does the placed model hide things the photo clearly shows in front of it? Then it is the wrong shape
+    # (for example a whole counter generated from a cut-out of one end) and the photo mesh should be kept.
+    h, w = depth.shape
+    mpath = work / "work" / f"{args.id}_mask.png"
+    own = np.asarray(Image.open(mpath).convert("L").resize((w, h))) > 127 if mpath.is_file() else np.ones((h, w), bool)
+    sw = sub @ ry.T + t
+    sc_ = (sw - off) @ rot
+    with np.errstate(divide="ignore", invalid="ignore"):
+        su = (k[0, 0] * sc_[:, 0] / sc_[:, 2] + k[0, 2]) * w
+        sv = (k[1, 1] * sc_[:, 1] / sc_[:, 2] + k[1, 2]) * h
+    sin = (sc_[:, 2] > 0.05) & (su >= 0) & (su < w) & (sv >= 0) & (sv < h)
+    si, sj = np.clip(sv.astype(int), 0, h - 1), np.clip(su.astype(int), 0, w - 1)
+    sd = depth[si, sj]
+    blocks = sin & ~own[si, sj] & (sd > 0) & (sc_[:, 2] < sd * 0.92 - 0.08)
+    in_front = sin & (sd > 0) & (sc_[:, 2] < sd * 1.06 + 0.05)  # samples the camera would see
+    overlap = float(blocks.sum() / max(1, in_front.sum()))
+
+    # dense enough that per-vertex colours from the photo don't smear across big triangles
+    try:
+        ext = float(np.max(wv.max(0) - wv.min(0)))
+        target = max(0.01, ext / 150)
+        for _ in range(4):
+            e = np.linalg.norm(wv[f[:, 0]] - wv[f[:, 1]], axis=1).max()
+            if e <= target or len(f) > 4 * args.max_faces:
+                break
+            wv, f = trimesh.remesh.subdivide(wv, f)
+    except Exception:
+        pass
+
     step("colouring the 3D model from the photo", 60, args.id)
     pc = (wv - off) @ rot  # world -> camera (rot rows are the world axes in camera space)
-    h, w = depth.shape
     z = pc[:, 2]
     with np.errstate(divide="ignore", invalid="ignore"):
         u = (k[0, 0] * pc[:, 0] / z + k[0, 2]) * w
@@ -915,9 +978,11 @@ def cmd_fit(args) -> dict:
     col = np.zeros((len(wv), 3), np.float32)
     col[visible] = image[vi[visible], ui[visible]] / 255.0
     if visible.any():
+        # sides the photo never saw: the object's typical colour, nudged towards the nearest seen colour
         tree = cKDTree(wv[visible])
         _, j = tree.query(wv[~visible])
-        col[~visible] = col[visible][j]
+        typical = np.median(col[visible], axis=0)
+        col[~visible] = 0.6 * typical + 0.4 * col[visible][j]
     else:
         col[:] = np.median(image.reshape(-1, 3), 0) / 255.0
     lo, hi = wv.min(0), wv.max(0)
@@ -926,7 +991,7 @@ def cmd_fit(args) -> dict:
     info = write_mesh(Path(args.work) / "mesh" / f"{name}.bin", wv - origin, f.astype(np.uint32).ravel(), col=col)
     step("done", 100)
     return {"id": args.id, "mesh_url": f"mesh/{name}.bin", "mesh_info": info, "position": origin.round(4).tolist(),
-            "size": (hi - lo).round(4).tolist(), "fit_error_m": round(err, 3),
+            "size": (hi - lo).round(4).tolist(), "fit_error_m": round(err, 3), "overlap": round(overlap, 3),
             "visible_share": round(float(visible.mean()), 3)}
 
 

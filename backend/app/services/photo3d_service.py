@@ -165,12 +165,13 @@ def room_prompt(prompt: str) -> tuple[str, str]:
     return pos, neg
 
 
-async def inpaint_room(comfy: ComfyUIService, work: Path, prompt: str, original: Path) -> str | None:
-    """Replace mesh/room.jpg with ComfyUI's painting of the room without its objects. Returns the checkpoint used."""
+async def inpaint_room(comfy: ComfyUIService, work: Path, prompt: str, max_pixels: int = 1_150_000) -> str | None:
+    """Replace mesh/room.jpg with ComfyUI's painting of the room without its objects and past the photo's edges.
+    Returns the checkpoint used, or None if there was nothing to do."""
     from PIL import Image, ImageFilter
 
-    img_p, mask_p = work / "work" / "image.png", work / "work" / "inpaint_mask.png"
-    if not (img_p.is_file() and mask_p.is_file()):
+    img_p, mask_p, room_p = work / "work" / "room_in.png", work / "work" / "inpaint_mask.png", work / "mesh" / "room.jpg"
+    if not (img_p.is_file() and mask_p.is_file() and room_p.is_file()):
         return None
     ckpt = await inpaint_checkpoint(comfy)
     if not ckpt:
@@ -179,8 +180,11 @@ async def inpaint_room(comfy: ComfyUIService, work: Path, prompt: str, original:
     mask = Image.open(mask_p).convert("L").resize(image.size)
     if not mask.getbbox():
         return None
-    rgba = image.convert("RGBA")
-    rgba.putalpha(mask.point(lambda v: 255 - v))  # transparent = paint here
+    # the model works best near its own resolution (about 1 megapixel), in multiples of 8
+    f = min(1.0, (max_pixels / (image.size[0] * image.size[1])) ** 0.5)
+    size = (max(64, int(image.size[0] * f) // 8 * 8), max(64, int(image.size[1] * f) // 8 * 8))
+    rgba = image.resize(size, Image.LANCZOS).convert("RGBA")
+    rgba.putalpha(mask.resize(size, Image.BILINEAR).point(lambda v: 0 if v > 127 else 255))  # transparent = paint
     src = work / "work" / "inpaint_in.png"
     rgba.save(src)
     name = await comfy.upload_image(src)
@@ -194,12 +198,35 @@ async def inpaint_room(comfy: ComfyUIService, work: Path, prompt: str, original:
     files = [f for f in await comfy.download_outputs(hist, work / "work") if f.suffix.lower() in (".png", ".jpg", ".webp")]
     if not files:
         raise Photo3DError("ComfyUI gave no image")
-    filled = Image.open(files[0]).convert("RGB")
-    # full-resolution photo where it is visible, the painting where the objects were
-    full = Image.open(original).convert("RGB")
-    cs = min(1.0, 4096 / max(full.size))
-    size = (max(1, round(full.size[0] * cs)), max(1, round(full.size[1] * cs)))
-    base = full.resize(size, Image.LANCZOS) if cs < 1 else full
-    m = mask.resize(size, Image.BILINEAR).filter(ImageFilter.GaussianBlur(max(1, size[0] / 600)))
-    Image.composite(filled.resize(size, Image.LANCZOS), base, m).save(work / "mesh" / "room.jpg", quality=90)
+    room = Image.open(room_p).convert("RGB")
+    painted = Image.open(files[0]).convert("RGB").resize(room.size, Image.LANCZOS)
+    m = mask.resize(room.size, Image.BILINEAR).filter(ImageFilter.GaussianBlur(max(1, room.size[0] / 800)))
+    Image.composite(painted, room, m).save(room_p, quality=90)  # the photo stays wherever it is visible
     return ckpt
+
+
+# Things that are part of the building, or hang from it, are not worth a generated 3D model.
+_NOT_FURNITURE = ("window", "door", "curtain", "blind", "light", "pendant", "chandelier", "picture", "painting",
+                  "frame", "mirror", "rug", "carpet", "mat", "wall", "floor", "ceiling", "beam", "column", "railing",
+                  "shelf", "hood", "backsplash", "tile", "art", "artwork", "poster")
+
+
+def full3d_candidate(o: dict) -> bool:
+    """Furniture-like: stands on the floor, has some bulk, and isn't part of the building."""
+    if o.get("group") != "objects":
+        return False
+    label = str(o.get("label", "")).lower()
+    if any(w in label.replace("-", " ").split() for w in _NOT_FURNITURE):
+        return False
+    pos, size = o.get("position") or [0, 0, 0], o.get("size") or [0, 0, 0]
+    return pos[1] < 0.2 and min(size[0], size[1]) > 0.15
+
+
+def bad_fit(fit: dict, o: dict) -> str:
+    """Why a fitted full 3D model should be thrown away ('' if it is fine)."""
+    if fit.get("overlap", 0) > 0.12:
+        return f"would cover {round(100 * fit['overlap'])}% of things the photo shows in front of it"
+    size = max(o.get("size") or [1, 1, 1])
+    if fit.get("fit_error_m", 0) > max(0.08, 0.1 * size):
+        return f"did not match the measured shape (off by {round(100 * fit['fit_error_m'])} cm on average)"
+    return ""

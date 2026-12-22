@@ -6,6 +6,21 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { buildObject, makeWorld, meshesReady, settle } from '../three/builders';
 import { isIndoor } from '../three/world';
 import type { SceneSpec } from '../types/scene';
+import type { Stage } from '../director/stage';
+
+export type RecordKind = 'beauty' | 'depth' | 'pose';
+export interface RecordOptions {
+  stage: Stage;
+  width: number;
+  height: number;
+  fps: number;
+  frames: number;
+  /** true: the scene's own camera (the photo's viewpoint); false: the view as it is now. */
+  sceneCamera: boolean;
+  kinds: RecordKind[];
+  onFrame: (kind: RecordKind, index: number, jpeg: Blob) => Promise<void>;
+  cancelled?: () => boolean;
+}
 
 export interface SceneHandle {
   /** Current view as a PNG blob. */
@@ -18,6 +33,8 @@ export interface SceneHandle {
   captureTurntable: (frames: number, onProgress?: (i: number) => void) => Promise<Blob[]>;
   /** Render the finished scene from the scene's own camera at w x h: colour image and depth map (for comparing with a target). */
   renderView: (w: number, h: number) => Promise<{ image: Blob; depth: Blob }>;
+  /** Step the director's stage frame by frame and render each pass (what you see, depth, pose skeletons). */
+  recordStage: (o: RecordOptions) => Promise<void>;
 }
 
 interface Props {
@@ -29,12 +46,14 @@ interface Props {
   onBuilt: () => void;
   /** Skip the one-by-one build animation (used between refinement rounds). */
   instant?: boolean;
+  /** The director's actors, if any. */
+  stage?: Stage | null;
 }
 
-export default function SceneView({ spec, buildKey, imageUrls, handleRef, onBuilt, instant }: Props) {
+export default function SceneView({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, stage }: Props) {
   return (
     <Canvas shadows camera={{ fov: 50, near: 0.05, far: 2000 }} gl={{ preserveDrawingBuffer: true, antialias: true }} dpr={[1, 2]}>
-      <SceneContent spec={spec} buildKey={buildKey} imageUrls={imageUrls} handleRef={handleRef} onBuilt={onBuilt} instant={instant} />
+      <SceneContent spec={spec} buildKey={buildKey} imageUrls={imageUrls} handleRef={handleRef} onBuilt={onBuilt} instant={instant} stage={stage} />
     </Canvas>
   );
 }
@@ -59,8 +78,11 @@ const easeOutBack = (t: number) => {
   return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
 };
 
-function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant }: Props) {
+function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, stage }: Props) {
   const { gl, scene, camera } = useThree();
+  useEffect(() => {
+    if (stage) stage.attach(scene);
+  }, [stage, scene]);
   const instantRef = useRef(instant);
   instantRef.current = instant;
 
@@ -237,8 +259,11 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant }
     };
   }, [built, spec, scene, camera, roomView]);
 
-  useFrame(() => {
-    if (!capturing.current) applyCutaway.current();
+  useFrame((_, delta) => {
+    if (!capturing.current) {
+      applyCutaway.current();
+      stage?.tick(Math.min(delta, 0.1));
+    }
     const a = anim.current;
     if (a.done || capturing.current) return;
     const t = performance.now() / 1000 - a.start;
@@ -440,6 +465,101 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant }
           applyCutaway.current();
         }
       },
+      recordStage: async (o) => {
+        const cam = camera as THREE.PerspectiveCamera;
+        capturing.current = true;
+        const c = controls.current;
+        const wasAuto = c?.autoRotate ?? false;
+        if (c) c.autoRotate = false;
+        o.stage.playing = false;
+        const saved = { pos: cam.position.clone(), quat: cam.quaternion.clone(), fov: cam.fov, aspect: cam.aspect };
+        const savedSize = gl.getSize(new THREE.Vector2());
+        const savedRatio = gl.getPixelRatio();
+        const bg = scene.background;
+        const hidden: THREE.Object3D[] = [];
+        scene.traverse((x) => {
+          if ((x as THREE.GridHelper).isLineSegments && x.visible) {
+            x.visible = false;
+            hidden.push(x);
+          }
+        });
+        const pose = document.createElement('canvas');
+        pose.width = o.width;
+        pose.height = o.height;
+        const ctx = pose.getContext('2d')!;
+        const blobOf = (cv: HTMLCanvasElement) =>
+          new Promise<Blob>((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('Capture failed'))), 'image/jpeg', 0.92));
+        try {
+          if (o.sceneCamera) {
+            cam.position.set(...spec.camera.position);
+            cam.fov = spec.camera.fov ?? 50;
+            cam.lookAt(...spec.camera.target);
+          }
+          cam.aspect = o.width / o.height;
+          cam.updateProjectionMatrix();
+          cam.updateMatrixWorld();
+          applyCutaway.current();
+          gl.setPixelRatio(1);
+          gl.setSize(o.width, o.height, false);
+          await meshesReady();
+          // one depth range for the whole clip (no flicker): the scene's extent seen from this camera
+          const box = new THREE.Box3().setFromObject(root.current ?? scene);
+          box.union(new THREE.Box3().setFromObject(o.stage.group));
+          let near = Infinity, far = 0;
+          for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
+            const d = -new THREE.Vector3(x, y, z).applyMatrix4(cam.matrixWorldInverse).z;
+            near = Math.min(near, d);
+            far = Math.max(far, d);
+          }
+          near = Math.max(0.05, near);
+          far = Math.min(Math.max(far, near + 1), near + 40);
+          const depthMat = new THREE.ShaderMaterial({
+            uniforms: { uNear: { value: near }, uFar: { value: far } },
+            vertexShader: 'varying float vZ; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vZ = -mv.z; gl_Position = projectionMatrix * mv; }',
+            fragmentShader: 'uniform float uNear; uniform float uFar; varying float vZ; void main(){ float d = clamp((vZ-uNear)/(uFar-uNear),0.0,1.0); gl_FragColor = vec4(vec3(pow(1.0-d,1.4)),1.0); }',
+            side: THREE.DoubleSide,
+          });
+          for (let i = 0; i < o.frames; i++) {
+            if (o.cancelled?.()) throw new Error('Stopped');
+            o.stage.setTime(i / o.fps);
+            if (o.kinds.includes('beauty')) {
+              scene.background = bg;
+              gl.render(scene, cam);
+              await o.onFrame('beauty', i, await toBlob('image/jpeg', 0.92));
+            }
+            if (o.kinds.includes('depth')) {
+              scene.background = new THREE.Color('#000000');
+              scene.overrideMaterial = depthMat;
+              gl.render(scene, cam);
+              scene.overrideMaterial = null;
+              scene.background = bg;
+              await o.onFrame('depth', i, await toBlob('image/jpeg', 0.92));
+            }
+            if (o.kinds.includes('pose')) {
+              drawPose(ctx, o.stage.keypoints(), cam, o.width, o.height);
+              await o.onFrame('pose', i, await blobOf(pose));
+            }
+          }
+          depthMat.dispose();
+        } finally {
+          scene.overrideMaterial = null;
+          scene.background = bg;
+          hidden.forEach((x) => (x.visible = true));
+          gl.setPixelRatio(savedRatio);
+          gl.setSize(savedSize.x, savedSize.y, false);
+          cam.position.copy(saved.pos);
+          cam.quaternion.copy(saved.quat);
+          cam.fov = saved.fov;
+          cam.aspect = saved.aspect;
+          cam.updateProjectionMatrix();
+          if (c) {
+            c.autoRotate = wasAuto;
+            c.update();
+          }
+          capturing.current = false;
+          applyCutaway.current();
+        }
+      },
       captureTurntable: async (frames, onProgress) => {
         capturing.current = true;
         const c = controls.current;
@@ -544,4 +664,47 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant }
       />
     </>
   );
+}
+
+// OpenPose body (COCO-18) colours and limbs, as ControlNet pose models expect them.
+const POSE_COLORS = [[255, 0, 0], [255, 85, 0], [255, 170, 0], [255, 255, 0], [170, 255, 0], [85, 255, 0], [0, 255, 0],
+  [0, 255, 85], [0, 255, 170], [0, 255, 255], [0, 170, 255], [0, 85, 255], [0, 0, 255], [85, 0, 255], [170, 0, 255],
+  [255, 0, 255], [255, 0, 170], [255, 0, 85]];
+const LIMBS = [[1, 2], [1, 5], [2, 3], [3, 4], [5, 6], [6, 7], [1, 8], [8, 9], [9, 10], [1, 11], [11, 12], [12, 13],
+  [1, 0], [0, 14], [14, 16], [0, 15], [15, 17]];
+
+function drawPose(ctx: CanvasRenderingContext2D, people: THREE.Vector3[][], cam: THREE.Camera, w: number, h: number) {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, w, h);
+  const stick = Math.max(2, Math.round(Math.min(w, h) / 130));
+  // far people first so near ones draw on top
+  const proj = people.map((pts) => pts.map((p) => {
+    const v = p.clone().project(cam);
+    return { x: (v.x * 0.5 + 0.5) * w, y: (1 - (v.y * 0.5 + 0.5)) * h, ok: v.z > -1 && v.z < 1, z: v.z };
+  }));
+  proj.sort((a, b) => b[1].z - a[1].z);
+  for (const pts of proj) {
+    ctx.globalAlpha = 0.6;
+    LIMBS.forEach(([a, b], i) => {
+      const p = pts[a], q = pts[b];
+      if (!p.ok || !q.ok) return;
+      const [r, g, bl] = POSE_COLORS[i];
+      ctx.strokeStyle = `rgb(${r},${g},${bl})`;
+      ctx.lineWidth = stick * 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(q.x, q.y);
+      ctx.stroke();
+    });
+    ctx.globalAlpha = 1;
+    pts.forEach((p, i) => {
+      if (!p.ok) return;
+      const [r, g, bl] = POSE_COLORS[i];
+      ctx.fillStyle = `rgb(${r},${g},${bl})`;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, stick, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
 }

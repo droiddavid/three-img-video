@@ -23,6 +23,9 @@ interface Props {
   onConvert: () => void;
   /** Measured photo-to-3D (MoGe-2 + SAM 2) instead of the language model designing the scene. */
   onConvertPhoto: () => void;
+  /** Photo → 3D also makes full 3D models of the objects (Hunyuan3D in ComfyUI). */
+  full3d: boolean;
+  onFull3d: (v: boolean) => void;
   converting: boolean;
 }
 
@@ -37,6 +40,11 @@ export default function ImagesTab(p: Props) {
           title="Measures the picture itself (MoGe-2) and cuts out each object (SAM 2): the 3D view matches the image">
           Photo → 3D (measured)
         </button>
+        <label className="check" style={{ marginTop: 0 }}
+          title="Hunyuan3D in ComfyUI makes each object a full 3D model, seen from all sides (about 1 min per object)">
+          <input type="checkbox" checked={p.full3d} onChange={(e) => p.onFull3d(e.target.checked)} />
+          Full 3D objects
+        </label>
         <label className="check" style={{ marginTop: 0 }}>
           Checkpoint
           <select value={p.checkpoint} onChange={(e) => p.onCheckpoint(e.target.value)}>

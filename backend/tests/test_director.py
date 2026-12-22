@@ -1,0 +1,152 @@
+import io
+import json
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.main import app
+from app.models.director import Script
+from app.services import comfyui_service, ollama_service
+from app.services.comfyui_workflows import h3_control_length, h3_control_video_workflow
+
+client = TestClient(app)
+
+SCRIPT = {
+    "title": "Hello",
+    "actors": [{"id": "a", "name": "Ann", "start": [0, 0]}, {"id": "b", "name": "Ben", "start": [2, 0]}],
+    "actions": [
+        {"actor": "a", "type": "walk_to", "target": "b"},
+        {"actor": "a", "type": "handshake", "target": "b"},
+        {"actor": "b", "type": "sit", "target": "chair_1"},
+        {"actor": "ghost", "type": "wave"},
+        {"actor": "b", "type": "pick_up", "target": "no_such_thing"},
+    ],
+    "video_prompt": "Two friends meet.",
+}
+
+
+def _jpeg(color="#777777", size=(64, 32)) -> bytes:
+    b = io.BytesIO()
+    Image.new("RGB", size, color).save(b, "JPEG")
+    return b.getvalue()
+
+
+def test_script_validation_keeps_what_is_playable():
+    s = Script.model_validate(SCRIPT).validated({"chair_1", "table"})
+    assert [a.type for a in s.actions] == ["walk_to", "handshake", "sit", "pick_up"]
+    assert s.actions[-1].target is None
+    assert any("ghost" in n for n in s.notes) and any("no_such_thing" in n for n in s.notes)
+
+
+def test_plan_uses_the_model_and_returns_a_valid_script(monkeypatch):
+    seen = {}
+
+    async def chat(self, msgs, model=None, fmt=None, on_progress=None, step=""):
+        seen["msgs"] = msgs
+        seen["fmt"] = fmt
+        return json.dumps(SCRIPT)
+
+    monkeypatch.setattr(ollama_service.OllamaService, "chat", chat)
+    r = client.post("/api/director/plan", json={
+        "instructions": "Ann greets Ben, then Ben sits down.",
+        "objects": [{"id": "chair_1", "label": "chair", "position": [1, 0, -2], "size": [0.5, 0.9, 0.5]}],
+        "floor": {"min": [-3, -4], "max": [3, 2]}, "job_id": "t1",
+    })
+    assert r.status_code == 200, r.text
+    script = r.json()["script"]
+    assert [a["id"] for a in script["actors"]] == ["a", "b"]
+    assert all(a["actor"] in ("a", "b") for a in script["actions"])
+    text = json.dumps(seen["msgs"])
+    assert "chair_1" in text and "Ann greets Ben" in text
+    assert seen["fmt"]["type"] == "object"
+
+
+def test_scripts_save_and_load():
+    assert client.get("/api/director/scripts/scene_abcd").status_code == 404
+    assert client.put("/api/director/scripts/scene_abcd", json=SCRIPT).status_code == 200
+    assert client.get("/api/director/scripts/scene_abcd").json()["title"] == "Hello"
+    assert client.put("/api/director/scripts/..%2Fx", json=SCRIPT).status_code in (400, 404)
+
+
+def _record(frames=6):
+    rid = client.post("/api/director/recordings", data={"script": json.dumps(SCRIPT), "fps": "24", "width": "64", "height": "32"}).json()["id"]
+    for kind in ("beauty", "depth", "pose"):
+        files = [("frames", (f"{i}.jpg", _jpeg(), "image/jpeg")) for i in range(frames)]
+        r = client.post(f"/api/director/recordings/{rid}/frames", data={"kind": kind, "first": "0"}, files=files)
+        assert r.status_code == 200, r.text
+    return rid
+
+
+def test_recording_makes_one_video_per_pass():
+    rid = _record()
+    r = client.post(f"/api/director/recordings/{rid}/finish")
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["frames"] == 6 and set(out["videos"]) == {"beauty", "depth", "pose"}
+    assert client.post("/api/director/recordings/nope_nope/finish").status_code == 404
+    bad = client.post(f"/api/director/recordings/{rid}/frames", data={"kind": "x", "first": "0"},
+                      files=[("frames", ("0.jpg", _jpeg(), "image/jpeg"))])
+    assert bad.status_code == 400
+
+
+def test_h3_length_and_workflow():
+    assert h3_control_length(1) == 5 and h3_control_length(22) == 22 and h3_control_length(38) == 22 and h3_control_length(39) == 39
+    assert h3_control_length(10_000) <= 362
+    wf = h3_control_video_workflow(
+        reference_name="ref.png", control_video_name="g.mp4", prompt="p", width=864, height=480, length=124,
+        unet="u", clip="c", video_vae="v", audio_vae=None, turbo_lora=None, controlnet_patch="cn",
+        strength=0.9, end_percent=1.0, steps=None, seed=1, fps=24.0)
+    types = {n["class_type"] for n in wf.values()}
+    assert {"VHS_LoadVideo", "MiniMaxH3FunControlNetApply", "MiniMaxH3ReferenceToVideo", "VHS_VideoCombine"} <= types
+    cn = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3FunControlNetApply")
+    assert cn["inputs"]["strength"] == 0.9
+    lv = next(n for n in wf.values() if n["class_type"] == "VHS_LoadVideo")
+    assert lv["inputs"]["video"] == "g.mp4" and lv["inputs"]["frame_load_cap"] == 124
+
+
+def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
+    rid = _record()
+    client.post(f"/api/director/recordings/{rid}/finish")
+    sent = {}
+
+    async def status(self):
+        return {"online": True}
+
+    async def combo(self, node, field):
+        return ["minimax_h3_fun_controlnet_union_pruned_int8_convrot.safetensors"]
+
+    async def has_node(self, name):
+        return True
+
+    async def h3_models(svc):
+        return {"available": True, "unet": "u.safetensors", "clip": "c.safetensors", "video_vae": "v.safetensors",
+                "audio_vae": None, "turbo_lora": None}
+
+    async def upload(self, path):
+        return path.name
+
+    async def queue(self, wf):
+        sent["wf"] = wf
+        return "pid"
+
+    async def wait_for(self, pid):
+        return {"outputs": {}}
+
+    async def download(self, hist, d):
+        p = d / "out.mp4"
+        p.write_bytes(b"fake")
+        return [p]
+
+    from app.api.routes import comfyui as comfy_route
+    monkeypatch.setattr(comfy_route, "_h3_models", h3_models)
+    for name, fn in (("status", status), ("combo", combo), ("has_node", has_node), ("upload_image", upload),
+                     ("queue_prompt", queue), ("wait_for", wait_for), ("download_outputs", download)):
+        monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
+    r = client.post("/api/director/video", data={"recording_id": rid, "prompt": "two friends", "control": "pose", "strength": "0.8"},
+                    files={"reference": ("r.jpg", _jpeg(), "image/jpeg")})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["url"].endswith(".mp4") and body["control"] == "pose"
+    lv = next(n for n in sent["wf"].values() if n["class_type"] == "VHS_LoadVideo")
+    assert lv["inputs"]["video"].endswith("_pose.mp4")
+    assert "no extra people" in body["prompt"]

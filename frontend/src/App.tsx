@@ -5,6 +5,8 @@ import JobCard, { type JobStep } from './components/JobCard';
 import ImagesTab, { type ImageBatch } from './components/ImagesTab';
 import PlanPanel from './components/PlanPanel';
 import MediaPanel from './components/MediaPanel';
+import DirectorPanel from './components/DirectorPanel';
+import { Stage as DirectorStage } from './director/stage';
 import RefinePanel, { type RefineSettings, type RoundView } from './components/RefinePanel';
 import { api, errorText, wasStopped, type JobProgress, type MediaFile, type Status } from './services/api';
 import { sampleScene } from './scenes/sampleScene';
@@ -82,6 +84,16 @@ export default function App() {
   const builtResolve = useRef<(() => void) | null>(null);
   const roundsRef = useRef<RoundView[]>([]);
   roundsRef.current = rounds;
+
+  // Director: the mannequins live in one Stage that the 3D view draws every frame.
+  const director = useMemo(() => new DirectorStage(), []);
+  const [refAspect, setRefAspect] = useState<number | null>(null);
+  useEffect(() => {
+    if (!images[0]) return setRefAspect(null);
+    let gone = false;
+    createImageBitmap(images[0]).then((b) => { if (!gone) setRefAspect(b.width / b.height); b.close(); }).catch(() => undefined);
+    return () => { gone = true; };
+  }, [images]);
 
   const imageUrls = useMemo(() => images.map((f) => URL.createObjectURL(f)), [images]);
   useEffect(() => () => imageUrls.forEach((u) => URL.revokeObjectURL(u)), [imageUrls]);
@@ -460,6 +472,7 @@ export default function App() {
           imageUrls={imageUrls}
           handleRef={sceneRef}
           instant={instant}
+          stage={director}
           onBuilt={() => {
             setStage('presenting');
             builtResolve.current?.();
@@ -483,6 +496,8 @@ export default function App() {
             onSelect={(img, batch) => setSelected({ img, batch })}
             onConvert={convertSelected}
             onConvertPhoto={convertSelectedPhoto}
+            full3d={full3d}
+            onFull3d={setFull3d}
             converting={converting || stage === 'conceiving' || photoBusy}
           />
         )}
@@ -527,6 +542,15 @@ export default function App() {
           onStart={() => void refineLoop(spec)}
           onStop={stopNow}
           onUse={(r) => show(r.scored)}
+        />
+        <DirectorPanel
+          spec={spec}
+          record={record}
+          status={status}
+          stage={director}
+          sceneRef={sceneRef}
+          reference={async () => images[0] ?? null}
+          aspect={refAspect}
         />
         <MediaPanel status={status} sceneRef={sceneRef} defaultPrompt={lastPrompt || spec.title} spec={spec} />
       </aside>

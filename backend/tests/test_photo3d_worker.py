@@ -117,5 +117,5 @@ def test_scene_and_fit(tmp_path, monkeypatch):
     trimesh.creation.box(extents=(1, 1, 1)).export(tmp_path / "raw.glb")
     fit = W.cmd_fit(types.SimpleNamespace(work=str(tmp_path / "out"), id="box", raw=str(tmp_path / "raw.glb"), max_faces=60000))
     assert np.allclose(fit["position"], [0.5, 0, -3.0], atol=0.1)
-    assert fit["fit_error_m"] < 0.05
+    assert fit["fit_error_m"] < 0.05 and fit["overlap"] < 0.12
     json.dumps(fit)
