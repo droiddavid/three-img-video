@@ -19,6 +19,8 @@ export interface Mannequin {
   /** Hand (end of right / left forearm) world positions. */
   hand: (side: 'L' | 'R') => THREE.Vector3;
   setPose: (p: Pose) => void;
+  /** Put the lower foot back on the floor after posing (for standing / walking / crouching poses). */
+  ground: () => void;
   keypoints: () => THREE.Vector3[];
 }
 
@@ -125,7 +127,23 @@ export function makeMannequin(height = 1.72, tint = '#d9d4cc'): Mannequin {
         J[j].rotation.set(r[0], r[1], r[2]);
       }
       J.hips.position.y = hipY - (p.drop ?? 0);
-      J.spine.rotation.x += p.lean ?? 0;
+      // Bending forward is shared like a real body: most from the hips (pelvis tips, legs stay put), the rest
+      // from the lower and upper back. Never more than about 80 degrees in all.
+      const lean = Math.max(-0.35, Math.min(1.4, p.lean ?? 0));
+      const pelvis = lean * 0.6;
+      J.hips.rotation.x += pelvis;
+      J.hipL.rotation.x -= pelvis;
+      J.hipR.rotation.x -= pelvis;
+      J.spine.rotation.x += lean * 0.25;
+      J.chest.rotation.x += lean * 0.15;
+    },
+    ground: () => {
+      // keep the lower foot on the floor (the pose may have bent the legs): move the hips, not the feet
+      root.updateMatrixWorld(true);
+      const yl = world(J.ankleL).y, yr = world(J.ankleR).y;
+      const low = Math.min(yl, yr) - root.position.y;
+      const want = 0.02 * h; // ankle height when standing straight
+      J.hips.position.y += want - low;
     },
     keypoints: () => {
       root.updateMatrixWorld(true);

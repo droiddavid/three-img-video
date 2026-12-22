@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 from app.core import jobs
 from app.core.config import settings
 from app.core.files import media_url, new_name
-from app.models.director import Script, script_schema
+from app.models.director import GUIDE_COLOURS, Script, missing_actions, script_schema
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
 from app.services.comfyui_workflows import h3_control_length, h3_control_video_workflow
 from app.services.director_prompt import director_messages
@@ -24,7 +24,7 @@ from app.services.ollama_service import OllamaError, OllamaService, _extract_jso
 router = APIRouter(prefix="/director", tags=["director"])
 
 _ID = re.compile(r"^[a-z0-9_]{4,40}$")
-KINDS = ("beauty", "depth", "pose")
+KINDS = ("beauty", "grey", "depth", "pose")
 
 
 class PlanRequest(BaseModel):
@@ -51,7 +51,9 @@ async def plan(req: PlanRequest):
         msgs = director_messages(req.instructions, objects, req.floor, req.camera,
                                  req.current.model_dump() if req.current else None, req.max_seconds)
         last = ""
-        for attempt in range(2):
+        asked_missing = False
+        best: Script | None = None
+        for attempt in range(3):
             raw = await ollama.chat(msgs, model=req.model, fmt=script_schema(),
                                     on_progress=jobs.progress_hook(job, started), step="writing the script")
             try:
@@ -66,7 +68,24 @@ async def plan(req: PlanRequest):
                 msgs = msgs + [{"role": "assistant", "content": raw[:4000]},
                                {"role": "user", "content": "The script has no actors. Add the people the directions ask for."}]
                 continue
-            return script.validated(ids).model_dump()
+            missing = missing_actions(req.instructions, script)
+            if missing and not asked_missing:
+                asked_missing = True
+                best = script
+                msgs = msgs + [{"role": "assistant", "content": raw[:6000]},
+                               {"role": "user", "content": "The directions also ask for: " + ", ".join(missing)
+                                + ". Add those actions (in the order the directions give) and reply with the whole corrected JSON."}]
+                continue
+            if missing and best is not None and len(missing_actions(req.instructions, best)) < len(missing):
+                script = best
+            out = script.validated(ids)
+            left = missing_actions(req.instructions, out)
+            if left:
+                out = out.model_copy(update={"notes": out.notes + ["The directions mention " + ", ".join(left)
+                                                                     + " but the script has no such action; add it in the editor."]})
+            return out.model_dump()
+        if best is not None:
+            return best.validated(ids).model_dump()
         raise OllamaError(f"The model did not return a usable script: {last}")
 
     try:
@@ -149,6 +168,30 @@ async def finish_recording(rec_id: str):
 
 # --------------------------------------------------------------------------------------------- final video
 
+def guide_prompt(scene: str, script: dict, control: str) -> str:
+    """The video prompt in sections, as the guide workflow wants it: who is who in the guide, follow its motion,
+    camera and timing but not its look, then the scene."""
+    actors = script.get("actors") or []
+    who = []
+    for i, a in enumerate(actors):
+        desc = (a.get("description") or "a person").strip().rstrip(".")
+        name = a.get("name") or a.get("id") or f"person {i + 1}"
+        if control == "grey":
+            who.append(f"The {GUIDE_COLOURS[i % len(GUIDE_COLOURS)]} figure in the guide video is {name}: {desc}.")
+        else:
+            who.append(f"{name}: {desc}.")
+    n = len(actors)
+    look = {"grey": "flat grey boxes and coloured mannequins", "depth": "depth map", "pose": "stick-figure pose"}[control]
+    parts = [
+        " ".join(who),
+        f"Follow the guide video exactly: the same people's paths, poses, timing and the camera move, but not its "
+        f"{look} look. Exactly {n} {'person' if n == 1 else 'people'} in the whole video, nobody else."
+        if n else "Follow the guide video exactly: the same layout, timing and camera move.",
+        scene or "Realistic people acting in the scene.",
+        "Photorealistic, natural skin and clothing, natural light.",
+    ]
+    return "\n\n".join(p for p in parts if p)
+
 async def _h3_files(svc: ComfyUIService) -> dict:
     from app.api.routes.comfyui import _h3_models, _pick
 
@@ -173,7 +216,7 @@ async def make_video(
     recording_id: str = Form(...),
     reference: UploadFile = File(...),
     prompt: str = Form(""),
-    control: str = Form("depth"),
+    control: str = Form("grey"),
     strength: float = Form(1.0),
     steps: int = Form(0),
     seed: int = Form(-1),
@@ -183,8 +226,8 @@ async def make_video(
     and nothing morphs where the mannequins weren't."""
     d = _rec_dir(recording_id)
     meta = json.loads((d / "meta.json").read_text())
-    if control not in ("depth", "pose"):
-        raise HTTPException(400, "control must be depth or pose")
+    if control not in ("grey", "depth", "pose"):
+        raise HTTPException(400, "control must be grey, depth or pose")
     guide = d / f"{control}.mp4"
     if not guide.is_file():
         raise HTTPException(400, f"The recording has no {control} pass; record again.")
@@ -214,8 +257,7 @@ async def make_video(
         guide_name = await svc.upload_image(guide_copy)
         w, h = int(meta.get("width") or 864), int(meta.get("height") or 480)
         frames = h3_control_length(int(meta.get("frames") or 124))
-        text = prompt.strip() or (meta.get("script") or {}).get("video_prompt", "") or "Realistic people acting in the scene."
-        text += " Photorealistic, natural skin and clothing, the people move exactly as in the guide video, no extra people."
+        text = guide_prompt(prompt.strip() or (meta.get("script") or {}).get("video_prompt", ""), meta.get("script") or {}, control)
         wf = h3_control_video_workflow(
             reference_name=ref_name, control_video_name=guide_name, prompt=text, width=w, height=h, length=frames,
             unet=m["unet"], clip=m["clip"], video_vae=m["video_vae"], audio_vae=m.get("audio_vae"),

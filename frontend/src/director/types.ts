@@ -2,7 +2,8 @@
  * or floor points, so a script works on any generated stage. */
 export type ActionType =
   | 'walk_to' | 'run_to' | 'turn_to' | 'look_at' | 'wait' | 'sit' | 'stand_up' | 'pick_up' | 'put_down' | 'give'
-  | 'reach' | 'point' | 'wave' | 'talk' | 'nod' | 'shake_head' | 'handshake' | 'hug' | 'clap' | 'bow';
+  | 'reach' | 'point' | 'wave' | 'talk' | 'nod' | 'shake_head' | 'handshake' | 'hug' | 'clap' | 'bow'
+  | 'climb_onto' | 'vault_over' | 'jump_down' | 'jump' | 'crouch';
 
 export interface Actor {
   id: string;
@@ -43,11 +44,23 @@ export interface Action {
   say?: string | null;
 }
 
+export type CameraMove = 'static' | 'orbit' | 'dolly_in' | 'dolly_out' | 'dolly_zoom' | 'crane_up' | 'crane_down'
+  | 'track' | 'follow' | 'low_angle' | 'overhead';
+
+export interface Shot {
+  move: CameraMove;
+  /** actor the camera is about (null = everyone) */
+  subject?: string | null;
+  /** degrees for orbit, metres for dollies and cranes */
+  amount?: number | null;
+}
+
 export interface Script {
   title: string;
   actors: Actor[];
   actions: Action[];
   props?: Prop[];
+  camera?: Shot;
   video_prompt?: string;
   notes?: string[];
 }

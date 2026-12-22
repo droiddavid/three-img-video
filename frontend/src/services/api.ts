@@ -247,7 +247,7 @@ export const api = {
   directorFinish: (id: string) =>
     http.post<{ id: string; videos: Record<string, string>; frames: number; fps: number }>(`/director/recordings/${id}/finish`, null, { timeout: 10 * 60_000 }).then((r) => r.data),
   directorVideoOptions: () => http.get<DirectorVideoOptions>('/director/video/options', { timeout: 60_000 }).then((r) => r.data),
-  directorVideo: (args: { recordingId: string; reference: Blob; prompt: string; control: 'depth' | 'pose'; strength: number; jobId: string; signal?: AbortSignal }) => {
+  directorVideo: (args: { recordingId: string; reference: Blob; prompt: string; control: 'grey' | 'depth' | 'pose'; strength: number; jobId: string; signal?: AbortSignal }) => {
     const form = new FormData();
     form.append('recording_id', args.recordingId);
     form.append('reference', args.reference, 'reference.png');

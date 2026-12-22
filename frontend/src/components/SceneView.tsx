@@ -8,7 +8,7 @@ import { isIndoor } from '../three/world';
 import type { SceneSpec } from '../types/scene';
 import type { Stage } from '../director/stage';
 
-export type RecordKind = 'beauty' | 'depth' | 'pose';
+export type RecordKind = 'beauty' | 'grey' | 'depth' | 'pose';
 export interface RecordOptions {
   stage: Stage;
   width: number;
@@ -265,6 +265,20 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
     if (!capturing.current) {
       applyCutaway.current();
       stage?.tick(Math.min(delta, 0.1));
+      // preview the script's camera move in the view
+      if (stage?.previewShot && stage.plan && stage.cameraMove !== 'static') {
+        const cam = camera as THREE.PerspectiveCamera;
+        const base = { position: new THREE.Vector3(...spec.camera.position), target: new THREE.Vector3(...spec.camera.target), fov: spec.camera.fov ?? 50 };
+        const c = stage.cameraAt(stage.time, base);
+        cam.position.copy(c.position);
+        cam.fov = c.fov;
+        cam.lookAt(c.target);
+        cam.updateProjectionMatrix();
+        if (controls.current) {
+          controls.current.autoRotate = false;
+          controls.current.target.copy(c.target);
+        }
+      }
     }
     const a = anim.current;
     if (a.done || capturing.current) return;
@@ -500,7 +514,22 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
           cam.aspect = o.width / o.height;
           cam.updateProjectionMatrix();
           cam.updateMatrixWorld();
-          if (o.frameActors) {
+          const moving = o.stage.cameraMove !== 'static';
+          const base = {
+            position: cam.position.clone(),
+            target: o.sceneCamera ? new THREE.Vector3(...spec.camera.target) : cam.getWorldDirection(new THREE.Vector3()).multiplyScalar(5).add(cam.position),
+            fov: cam.fov,
+          };
+          const placeCamera = (t: number) => {
+            if (!moving) return;
+            const c = o.stage.cameraAt(t, base);
+            cam.position.copy(c.position);
+            cam.fov = c.fov;
+            cam.lookAt(c.target);
+            cam.updateProjectionMatrix();
+            cam.updateMatrixWorld();
+          };
+          if (o.frameActors && !moving) {
             // same spot, narrower lens: everything the actors do (whole clip) fills about 3/4 of the picture height
             const ab = o.stage.actionBounds();
             if (!ab.isEmpty()) {
@@ -530,10 +559,13 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
           const box = new THREE.Box3().setFromObject(root.current ?? scene);
           box.union(new THREE.Box3().setFromObject(o.stage.group));
           let near = Infinity, far = 0;
-          for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
-            const d = -new THREE.Vector3(x, y, z).applyMatrix4(cam.matrixWorldInverse).z;
-            near = Math.min(near, d);
-            far = Math.max(far, d);
+          for (const tt of moving ? [0, 0.25, 0.5, 0.75, 1].map((f) => f * (o.frames - 1) / o.fps) : [0]) {
+            placeCamera(tt);
+            for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
+              const d = -new THREE.Vector3(x, y, z).applyMatrix4(cam.matrixWorldInverse).z;
+              near = Math.min(near, d);
+              far = Math.max(far, d);
+            }
           }
           near = Math.max(0.05, near);
           far = Math.min(Math.max(far, near + 1), near + 40);
@@ -546,10 +578,21 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
           for (let i = 0; i < o.frames; i++) {
             if (o.cancelled?.()) throw new Error('Stopped');
             o.stage.setTime(i / o.fps);
+            placeCamera(i / o.fps);
+            applyCutaway.current();
             if (o.kinds.includes('beauty')) {
               scene.background = bg;
               gl.render(scene, cam);
               await o.onFrame('beauty', i, await toBlob('image/jpeg', 0.92));
+            }
+            if (o.kinds.includes('grey')) {
+              // the "workbench" guide: flat grey set, each actor in its own colour
+              scene.background = new THREE.Color('#9e9e9e');
+              const undo = o.stage.guideLook(scene);
+              gl.render(scene, cam);
+              undo();
+              scene.background = bg;
+              await o.onFrame('grey', i, await toBlob('image/jpeg', 0.92));
             }
             if (o.kinds.includes('depth')) {
               scene.background = new THREE.Color('#000000');

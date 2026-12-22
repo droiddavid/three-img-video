@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 ActionType = Literal[
     "walk_to", "run_to", "turn_to", "look_at", "wait", "sit", "stand_up", "pick_up", "put_down", "give",
     "reach", "point", "wave", "talk", "nod", "shake_head", "handshake", "hug", "clap", "bow",
+    "climb_onto", "vault_over", "jump_down", "jump", "crouch",
 ]
 ACTION_TYPES: tuple[str, ...] = ActionType.__args__  # type: ignore[attr-defined]
 
@@ -69,11 +70,34 @@ class Prop(BaseModel):
         return v + [0.15] * (3 - len(v))
 
 
+CameraMove = Literal["static", "orbit", "dolly_in", "dolly_out", "dolly_zoom", "crane_up", "crane_down", "track",
+                     "follow", "low_angle", "overhead"]
+CAMERA_MOVES: tuple[str, ...] = CameraMove.__args__  # type: ignore[attr-defined]
+
+# Colours of the actors in the grey guide video (same order as frontend/src/director/stage.ts GUIDE_COLOURS), so
+# the video prompt can say which figure is whom.
+GUIDE_COLOURS = ["blue", "red", "green", "yellow", "purple", "orange", "cyan", "pink"]
+
+
+class Shot(BaseModel):
+    """How the camera moves during the shot (it starts from the scene's camera)."""
+    move: CameraMove = "static"
+    subject: str | None = None  # actor the camera follows / frames; None = all of them
+    amount: float | None = None  # move size: degrees for orbit, metres for dollies and cranes
+
+    @field_validator("move", mode="before")
+    @classmethod
+    def _move(cls, v):
+        v = str(v or "static").strip().lower().replace(" ", "_").replace("-", "_")
+        return v if v in CAMERA_MOVES else "static"
+
+
 class Script(BaseModel):
     title: str = "Untitled scene"
     actors: list[Actor] = Field(default_factory=list, max_length=8)
     actions: list[Action] = Field(default_factory=list, max_length=80)
     props: list[Prop] = Field(default_factory=list, max_length=12)
+    camera: Shot = Field(default_factory=Shot)
     video_prompt: str = ""  # what the final photoreal video shows (people's looks, mood, light)
     notes: list[str] = Field(default_factory=list)
 
@@ -102,7 +126,54 @@ class Script(BaseModel):
             acts.append(a)
         actors = [x if (not x.start_near or x.start_near in object_ids or x.start_near in ids)
                   else x.model_copy(update={"start_near": None}) for x in self.actors]
-        return self.model_copy(update={"actions": acts, "actors": actors, "props": props, "notes": notes})
+        cam = self.camera
+        if cam.subject and cam.subject not in ids:
+            cam = cam.model_copy(update={"subject": None})
+        return self.model_copy(update={"actions": acts, "actors": actors, "props": props, "notes": notes, "camera": cam})
+
+
+# Plain-language cues for each kind of action (any scene: these are about what people do, not where).
+_CUES: dict[str, str] = {
+    "hug": r"\bhug(s|ged|ging)?\b|\bembrac",
+    "wave": r"\bwav(e|es|ed|ing)\b",
+    "handshake": r"\bshak(e|es|ing)\s+hands\b|\bshook\s+hands\b|\bhandshake",
+    "sit": r"\bsit(s|ting)?\s+(down|on|in)\b|\bsat\s+(down|on|in)\b|\b(go|goes|went)\s+(and\s+)?sit\b|\btakes?\s+a\s+seat\b",
+    "stand_up": r"\bstand(s|ing)?\s+up\b|\bstood\s+up\b|\bgets?\s+up\b|\brises\b",
+    "pick_up": r"\bpick(s|ed|ing)?\s+(it\s+|\w+\s+)?up\b|\bgrab|\btakes?\s+(the|a|her|his)\b",
+    "put_down": r"\bput(s|ting)?\b|\bplace[sd]?\b|\bset(s)?\s+(it\s+)?down\b|\bdrops?\b",
+    "give": r"\bgives?\b|\bgave\b|\bhands?\s+(it|her|him|them|over)\b",
+    "point": r"\bpoint(s|ed|ing)?\b",
+    "clap": r"\bclap",
+    "bow": r"\bbow(s|ed|ing)?\b",
+    "nod": r"\bnod(s|ded|ding)?\b",
+    "shake_head": r"\bshak(e|es|ing)\s+(his|her|their|the)\s+head\b",
+    "talk": r"\b(say|says|said|talk|talks|speak|speaks|tell|tells|ask|asks|chat|chats)\b",
+    "run_to": r"\brun(s|ning)?\b|\bran\b|\brush",
+    "vault_over": r"\bvault|\bhurdl|\bleaps?\s+over\b|\bjumps?\s+over\b",
+    "climb_onto": r"\bclimb|\bscal(e|es|ing)\b|\bclambers?\b",
+    "jump_down": r"\bjumps?\s+(down|off)\b|\bdrops?\s+(down|off)\b|\bleaps?\s+(down|off)\b",
+    "crouch": r"\bcrouch|\bduck(s|ing)?\b|\bhides?\s+behind\b|\bsquat",
+}
+
+
+def missing_actions(instructions: str, script: "Script") -> list[str]:
+    """Actions the directions plainly ask for that the script doesn't contain (a check on the model)."""
+    import re
+
+    text = instructions.lower()
+    have = {a.type for a in script.actions}
+    if any(x.start_pose == "sitting" for x in script.actors):
+        have.add("sit")  # "a man sitting nearby" is a starting state
+    out = []
+    for kind, cue in _CUES.items():
+        if kind in have or not re.search(cue, text):
+            continue
+        if kind == "run_to" and "walk_to" in have and not re.search(r"\brun", text):
+            continue
+        if kind == "put_down" and "give" in have:
+            continue
+        out.append(kind)
+    return out
 
 
 def script_schema() -> dict:
@@ -128,6 +199,10 @@ def script_schema() -> dict:
                 "start": {"type": ["number", "null"]}, "duration": {"type": ["number", "null"]},
                 "say": {"type": ["string", "null"]},
             }, "required": ["actor", "type"]}},
+            "camera": {"type": "object", "properties": {
+                "move": {"type": "string", "enum": list(CAMERA_MOVES)}, "subject": {"type": ["string", "null"]},
+                "amount": {"type": ["number", "null"]},
+            }, "required": ["move"]},
             "video_prompt": {"type": "string"},
         },
         "required": ["title", "actors", "props", "actions", "video_prompt"],

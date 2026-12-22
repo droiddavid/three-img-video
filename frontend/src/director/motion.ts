@@ -17,8 +17,12 @@ const NEEDS_CLOSE: Partial<Record<ActionType, number>> = { pick_up: 0.75, put_do
 /** The script's durations are hints; nothing gets shorter than this share of its natural length. */
 const MIN_SHARE = 0.75;
 const SEAT_W = 0.62; // room one sitting person takes along a seat
+/** Furniture words for "something to sit on" (any kind of scene); height decides when nothing is named so. */
+const SEAT_WORDS = /\b(sofa|couch|chair|armchair|bench|stool|seat|settee|loveseat|ottoman|bed|pew|throne|sofa_\w+|chair_\w+)/i;
 
 export interface StageInfo {
+  /** Object labels by id (to tell seats from tables when the script doesn't say which). */
+  labels?: Map<string, string>;
   camera?: { position: number[]; target: number[] } | null;
   /** Height of the highest surface at (x, z) below maxY, from the real scene geometry (null = nothing). */
   surfaceAt?: (x: number, z: number, maxY: number) => number | null;
@@ -41,6 +45,11 @@ export interface Seg {
   say?: string | null;
   respondTo?: ActionType;
   run?: boolean;
+  /** Height of the feet above the floor at the start / end (standing on something). */
+  y0: number;
+  y1: number;
+  /** For vaults / climbs: where the hands go (top of the obstacle). */
+  grip?: THREE.Vector3;
 }
 
 export interface HoldEvent {
@@ -66,6 +75,7 @@ interface State {
   sit: number; // -1 standing, else seat height
   holding: string | null;
   seat: { id: string; slot: number; front: [number, number] } | null;
+  y: number; // standing on something this high (0 = the floor)
 }
 
 const yawTo = (from: [number, number], to: [number, number], fallback: number) => {
@@ -103,6 +113,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
   const captions: Plan['captions'] = [];
   const holder = new Map<string, string | null>(); // object -> actor
 
+  const labels = info.labels ?? new Map<string, string>();
   const props = new Map((script.props ?? []).filter((p) => !nav.footprints.has(p.id)).map((p) => [p.id, p]));
   /** Where each prop is during compiling: on a support object / the floor, or in someone's hand. */
   const propAt = new Map<string, { x: number; z: number; y: number; on: string | null }>();
@@ -228,9 +239,22 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     heights.set(a.id, h);
     let p: [number, number] = a.start ? [a.start[0], a.start[1]] : [i * 0.8, 0];
     let yaw = Math.PI - ((a.facing ?? 0) * Math.PI) / 180; // facing in degrees, 0 = towards -z
-    const st: State = { pos: p, yaw, t: 0, sit: -1, holding: null, seat: null };
-    if (a.start_pose === 'sitting' && canSit(a.start_near)) {
-      const seat = seatOf(a.start_near!, p, h)!;
+    const st: State = { pos: p, yaw, t: 0, sit: -1, holding: null, seat: null, y: 0 };
+    // seated at the start: on the named seat, else the nearest thing to sit on (seat-like names first)
+    let seatId = a.start_pose === 'sitting' && canSit(a.start_near) ? a.start_near! : null;
+    if (a.start_pose === 'sitting' && !seatId) {
+      let bd = Infinity;
+      for (const [id, f] of nav.footprints) {
+        if (!canSit(id)) continue;
+        const d = Math.hypot(f.cx - p[0], f.cz - p[1]) + (SEAT_WORDS.test(`${id} ${labels.get(id) ?? ''}`) ? 0 : 3);
+        if (d < bd) {
+          bd = d;
+          seatId = id;
+        }
+      }
+    }
+    if (seatId) {
+      const seat = seatOf(seatId, p, h)!;
       st.pos = seat.seat;
       st.yaw = seat.yaw;
       st.sit = seat.y;
@@ -322,9 +346,10 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     s.pos = seg.to;
     s.yaw = seg.yaw1;
     s.sit = seg.sit1;
+    s.y = seg.y1;
   };
   const base = (s: State, t0: number, dur: number, type: Seg['type']): Seg => ({
-    t0, t1: t0 + dur, type, from: s.pos, to: s.pos, yaw0: s.yaw, yaw1: s.yaw, sit0: s.sit, sit1: s.sit,
+    t0, t1: t0 + dur, type, from: s.pos, to: s.pos, yaw0: s.yaw, yaw1: s.yaw, sit0: s.sit, sit1: s.sit, y0: s.y, y1: s.y,
   });
   const standUp = (actor: string, s: State, dur = DEFAULT_DUR.stand_up!) => {
     if (s.sit < 0) return;
@@ -339,6 +364,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
   };
   const walk = (actor: string, s: State, goal: [number, number], faceTo: [number, number] | null, run = false) => {
     standUp(actor, s);
+    if (s.y > 0.05) jumpDown(actor, s, goal);
     const pts = nav.path(s.pos, goal);
     const p = polyline(pts);
     if (p.len < 0.05) {
@@ -362,6 +388,84 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     seg.yaw1 = s.yaw + angDiff(s.yaw, y1);
     push(actor, seg);
   };
+  /** Top of an obstacle at a floor point, from the real geometry when there is some. */
+  const topAt = (id: string, x: number, z: number) => surface(x, z, objTop(id) + 0.05, objTop(id));
+  /** Point inside a footprint, `inset` metres in from the edge nearest `from`. */
+  const onTop = (f: Footprint, from: [number, number], inset: number): [number, number] => {
+    const c = Math.cos(f.a), sn = Math.sin(f.a);
+    const dx = from[0] - f.cx, dz = from[1] - f.cz;
+    const lx = dx * c - dz * sn, lz = dx * sn + dz * c;
+    const ix = Math.max(0, f.hx - inset), iz = Math.max(0, f.hz - inset);
+    const qx = Math.max(-ix, Math.min(ix, lx)), qz = Math.max(-iz, Math.min(iz, lz));
+    return [f.cx + qx * c + qz * sn, f.cz - qx * sn + qz * c];
+  };
+  const jumpDown = (actor: string, s: State, toward: [number, number] | null) => {
+    if (s.y <= 0.05) return;
+    // the nearest open floor in the direction asked (or ahead)
+    const dir = toward ? [toward[0] - s.pos[0], toward[1] - s.pos[1]] : [Math.sin(s.yaw), Math.cos(s.yaw)];
+    const n = Math.hypot(dir[0], dir[1]) || 1;
+    let land: [number, number] | null = null;
+    for (let d = 0.4; d <= 2.0 && !land; d += 0.1) {
+      const x = s.pos[0] + (dir[0] / n) * d, z = s.pos[1] + (dir[1] / n) * d;
+      if (nav.isFree(x, z)) land = [x, z];
+    }
+    land = land ?? nav.nearestFree(s.pos[0], s.pos[1]);
+    const seg = base(s, s.t, 0.75 + Math.min(0.5, s.y * 0.3), 'jump_down');
+    seg.to = land;
+    seg.yaw1 = yawTo(s.pos, land, s.yaw);
+    seg.y1 = 0;
+    push(actor, seg);
+  };
+  const climbOnto = (actor: string, s: State, id: string) => {
+    const f = nav.footprints.get(id);
+    if (!f) return;
+    standUp(actor, s);
+    jumpDown(actor, s, [f.cx, f.cz]);
+    const start = nav.approach(f, s.pos, 0.3);
+    walk(actor, s, start, [f.cx, f.cz]);
+    const dest = onTop(f, s.pos, Math.min(0.35, Math.min(f.hx, f.hz) * 0.6));
+    const top = topAt(id, dest[0], dest[1]);
+    const h = heights.get(actor) ?? 1.72;
+    if (top > 0.9 * h) warnings.push(`${actor}: '${id}' is ${top.toFixed(1)} m high; a climb that high looks forced`);
+    const seg = base(s, s.t, 1.0 + top * 0.9, 'climb_onto');
+    seg.to = dest;
+    seg.yaw1 = yawTo(s.pos, dest, s.yaw);
+    seg.y1 = top;
+    const edge = onTop(f, s.pos, 0.05);
+    seg.grip = new THREE.Vector3(edge[0], top, edge[1]);
+    push(actor, seg);
+  };
+  const vaultOver = (actor: string, s: State, id: string, run: boolean) => {
+    const f = nav.footprints.get(id);
+    if (!f) return;
+    standUp(actor, s);
+    jumpDown(actor, s, [f.cx, f.cz]);
+    const near = nav.approach(f, s.pos, 0.35);
+    walk(actor, s, near, [f.cx, f.cz], run);
+    // straight across the obstacle to its far side
+    const dx = f.cx - s.pos[0], dz = f.cz - s.pos[1];
+    const n = Math.hypot(dx, dz) || 1;
+    let far: [number, number] | null = null;
+    for (let d = n; d <= n + Math.max(f.hx, f.hz) * 2 + 1.2 && !far; d += 0.1) {
+      const x = s.pos[0] + (dx / n) * d, z = s.pos[1] + (dz / n) * d;
+      if (d > n && nav.isFree(x, z)) far = [x, z];
+    }
+    if (!far) {
+      warnings.push(`${actor}: no room to land behind '${id}'; climbing onto it instead`);
+      climbOnto(actor, s, id);
+      return;
+    }
+    const top = topAt(id, f.cx, f.cz);
+    const span = Math.hypot(far[0] - s.pos[0], far[1] - s.pos[1]);
+    const seg = base(s, s.t, 0.55 + span * 0.28 + top * 0.3, 'vault_over');
+    seg.to = far;
+    seg.yaw1 = yawTo(s.pos, far, s.yaw);
+    seg.yaw0 = seg.yaw1;
+    const g = onTop(f, s.pos, 0.08);
+    seg.grip = new THREE.Vector3(g[0], top, g[1]);
+    push(actor, seg);
+  };
+
   const goNear = (actor: string, s: State, target: string | null | undefined, at: [number, number] | null | undefined, dist: number) => {
     const p = where(target, at);
     if (!p) return;
@@ -401,6 +505,40 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
         if (target && fp(target) && !states.has(target)) walk(a.actor, s, nav.approach(fp(reachTarget(target))!, s.pos), p, a.type === 'run_to');
         else if (target && states.has(target)) goNear(a.actor, s, target, null, 0.85);
         else walk(a.actor, s, nav.nearestFree(p[0], p[1]), null, a.type === 'run_to');
+        break;
+      }
+      case 'climb_onto': {
+        if (target && nav.footprints.has(target)) climbOnto(a.actor, s, target);
+        else warnings.push(`${a.actor}: climb onto needs an object`);
+        break;
+      }
+      case 'vault_over': {
+        if (target && nav.footprints.has(target)) vaultOver(a.actor, s, target, true);
+        else warnings.push(`${a.actor}: vault over needs an object`);
+        break;
+      }
+      case 'jump_down': {
+        if (s.y > 0.05) jumpDown(a.actor, s, where(target, at));
+        break;
+      }
+      case 'jump': {
+        standUp(a.actor, s);
+        const seg = base(s, s.t, Math.max(0.7, a.duration ?? 0.9), 'jump');
+        const p = where(target, at);
+        if (p && s.y <= 0.05) {
+          // a jump forward (across a gap or to a spot), at most ~1.5 m
+          const dx = p[0] - s.pos[0], dz = p[1] - s.pos[1];
+          const d = Math.min(1.5, Math.hypot(dx, dz));
+          const n = Math.hypot(dx, dz) || 1;
+          seg.to = nav.nearestFree(s.pos[0] + (dx / n) * d, s.pos[1] + (dz / n) * d);
+          seg.yaw0 = seg.yaw1 = yawTo(s.pos, p, s.yaw);
+        }
+        push(a.actor, seg);
+        break;
+      }
+      case 'crouch': {
+        standUp(a.actor, s);
+        push(a.actor, base(s, s.t, Math.max(0.8, a.duration ?? 2.0), 'crouch'));
         break;
       }
       case 'turn_to': {
@@ -489,7 +627,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
           const o = states.get(seg.aimActor)!;
           const r: Seg = {
             t0: seg.t0, t1: seg.t1, type: 'respond', respondTo: a.type, from: o.pos, to: o.pos,
-            yaw0: o.yaw, yaw1: yawTo(o.pos, s.pos, o.yaw), sit0: o.sit, sit1: o.sit, aimActor: a.actor,
+            yaw0: o.yaw, yaw1: yawTo(o.pos, s.pos, o.yaw), sit0: o.sit, sit1: o.sit, y0: o.y, y1: o.y, aimActor: a.actor,
             aim: new THREE.Vector3(s.pos[0], (a.type === 'hug' ? 0.7 : 0.55) * (heights.get(a.actor) ?? 1.72), s.pos[1]),
           };
           if (o.t <= seg.t1 - 0.3) {
@@ -523,6 +661,8 @@ const env = (t: number, t0: number, t1: number, ramp = 0.35) => {
 
 export interface ActorFrame {
   x: number;
+  /** feet height (standing on something) */
+  y: number;
   z: number;
   yaw: number;
   pose: Pose;
@@ -531,6 +671,8 @@ export interface ActorFrame {
   handL: THREE.Vector3 | null;
   handW: number; // 0..1 how far the hands are on their way
   look: THREE.Vector3 | null;
+  /** Feet planted on the floor (not sitting or getting up / down). */
+  grounded: boolean;
 }
 
 function walkPose(phase: number, amt: number, run: boolean): Pose {
@@ -557,7 +699,10 @@ function sitPose(k: number, seat: number, height: number): Pose {
   };
 }
 
-const ZERO: Pose = { shoulderL: [0, 0, 0.06], shoulderR: [0, 0, -0.06], elbowL: [-0.12, 0, 0], elbowR: [-0.12, 0, 0] };
+const ZERO_POSE: Pose = { shoulderL: [0, 0, 0.06], shoulderR: [0, 0, -0.06], elbowL: [-0.12, 0, 0], elbowR: [-0.12, 0, 0] };
+
+/** A fresh standing pose (never share one: poses are edited in place). */
+const zero = (): Pose => JSON.parse(JSON.stringify(ZERO_POSE));
 
 function mix(a: Pose, b: Pose, w: number): Pose {
   const out: Pose = {};
@@ -572,6 +717,16 @@ function mix(a: Pose, b: Pose, w: number): Pose {
     }
   }
   return out;
+}
+
+/** How far to bend (hips/back) and crouch (knees) to get a hand down to height y. */
+function bendFor(y: number, h: number, seated: boolean): { lean: number; squat: number } {
+  const k = h / 1.72;
+  const shoulder = (seated ? 1.05 : 1.41) * k, arm = 0.64 * k;
+  const need = Math.max(0, shoulder - y - 0.6 * arm);
+  const lean = Math.min(seated ? 0.6 : 1.0, need * 1.5);
+  const squat = seated ? 0 : Math.max(0, Math.min(0.33 * h, need - 0.45 * k));
+  return { lean: squat > 0.1 * k ? Math.min(lean, 0.75) : lean, squat };
 }
 
 /** Hands for a hug: around the other person's back, one a little higher than the other. */
@@ -591,14 +746,15 @@ export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
   const h = plan.heights.get(actor) ?? 1.72;
   let seg = segs.find((s) => t >= s.t0 && t < s.t1) ?? null;
   if (!seg) seg = t < (segs[0]?.t0 ?? 0) ? null : segs[segs.length - 1] ?? null;
-  if (!seg) return { x: 0, z: 0, yaw: 0, pose: ZERO, handR: null, handL: null, handW: 0, look: null };
+  if (!seg) return { x: 0, y: 0, z: 0, yaw: 0, pose: zero(), handR: null, handL: null, handW: 0, look: null, grounded: true };
   const k = Math.max(0, Math.min(1, (t - seg.t0) / Math.max(1e-6, seg.t1 - seg.t0)));
   const after = t >= seg.t1;
   let x = seg.to[0], z = seg.to[1], yaw = seg.yaw1;
-  let pose: Pose = { ...ZERO };
+  let y = after ? seg.y1 : seg.y0;
+  let pose: Pose = zero();
   let handR: THREE.Vector3 | null = null, handL: THREE.Vector3 | null = null, handW = 0;
   let look: THREE.Vector3 | null = null;
-  const sitting = (s: number) => (s >= 0 ? sitPose(1, s, h) : ZERO);
+  const sitting = (s: number) => (s >= 0 ? sitPose(1, s, h) : zero());
 
   if (!after && (seg.type === 'walk_to' || seg.type === 'run_to') && seg.path) {
     const walkTime = seg.t1 - seg.t0 - 0.35;
@@ -612,6 +768,58 @@ export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
     yaw = tt > walkTime ? p.yaw + angDiff(p.yaw, seg.yaw1) * settle : seg.yaw0 + angDiff(seg.yaw0, p.yaw) * blendIn;
     const amt = Math.min(blendIn, 1 - settle);
     pose = walkPose((s / (0.36 * h)) * Math.PI, amt, !!seg.run);
+  } else if (!after && (seg.type === 'vault_over' || seg.type === 'climb_onto' || seg.type === 'jump_down' || seg.type === 'jump')) {
+    const L = 0.245 * h;
+    const tuck = (a: number): Pose => ({
+      hipL: [-a, 0, 0.05], hipR: [-a, 0, -0.05], kneeL: [2 * a, 0, 0], kneeR: [2 * a, 0, 0], ankleL: [-a * 0.6, 0, 0], ankleR: [-a * 0.6, 0, 0],
+      shoulderL: [-0.4, 0, 0.15], shoulderR: [-0.4, 0, -0.15], elbowL: [-0.5, 0, 0], elbowR: [-0.5, 0, 0],
+    });
+    if (seg.type === 'jump_down' || seg.type === 'jump') {
+      // crouch, take off, fly in an arc, land in a crouch
+      const kk = smooth(Math.max(0, Math.min(1, (k - 0.2) / 0.6)));
+      x = seg.from[0] + (seg.to[0] - seg.from[0]) * kk;
+      z = seg.from[1] + (seg.to[1] - seg.from[1]) * kk;
+      yaw = seg.yaw0 + angDiff(seg.yaw0, seg.yaw1) * Math.min(1, k * 3);
+      const fly = Math.max(0, Math.min(1, (k - 0.2) / 0.6));
+      const hop = seg.type === 'jump' ? 0.35 : 0.12;
+      y = seg.y0 + (seg.y1 - seg.y0) * fly + Math.sin(Math.PI * fly) * hop;
+      const crouch = k < 0.2 ? Math.sin((k / 0.2) * Math.PI * 0.5) : k > 0.8 ? Math.sin(((1 - k) / 0.2) * Math.PI * 0.5) : 0.2;
+      pose = mix(zero(), tuck(0.75), crouch);
+      pose.shoulderL = [-1.0 * fly * (1 - fly) * 4, 0, 0.3];
+      pose.shoulderR = [-1.0 * fly * (1 - fly) * 4, 0, -0.3];
+      pose.lean = 0.25 * crouch;
+    } else if (seg.type === 'vault_over') {
+      // hands on the top, body swings over with the legs tucked, lands on the far side
+      const kk = smooth(k);
+      x = seg.from[0] + (seg.to[0] - seg.from[0]) * kk;
+      z = seg.from[1] + (seg.to[1] - seg.from[1]) * kk;
+      const top = seg.grip?.y ?? 0.8;
+      const arc = Math.sin(Math.PI * kk);
+      y = Math.max(0, top - 0.45 * h + 0.15) * arc;
+      pose = mix(zero(), tuck(Math.min(1.25, 0.4 + top / L * 0.45)), arc);
+      pose.lean = 0.35 * arc;
+      if (seg.grip && k < 0.6) {
+        handR = seg.grip.clone().add(new THREE.Vector3(Math.cos(yaw) * -0.15, 0.03, Math.sin(yaw) * 0.15));
+        handL = seg.grip.clone().add(new THREE.Vector3(Math.cos(yaw) * 0.15, 0.03, -Math.sin(yaw) * 0.15));
+        handW = env(k, 0, 0.6, 0.15);
+      }
+    } else {
+      // climb: hands on the edge, pull up (body rises, knees tuck), step forward onto the top, stand up
+      const top = seg.y1;
+      const rise = smooth(Math.max(0, Math.min(1, (k - 0.15) / 0.55)));
+      const step = smooth(Math.max(0, Math.min(1, (k - 0.55) / 0.4)));
+      x = seg.from[0] + (seg.to[0] - seg.from[0]) * step;
+      z = seg.from[1] + (seg.to[1] - seg.from[1]) * step;
+      y = top * rise;
+      const kneel = Math.sin(Math.PI * Math.min(1, k / 0.85));
+      pose = mix(zero(), tuck(Math.min(1.2, 0.3 + top * 0.9)), kneel);
+      pose.lean = 0.5 * kneel;
+      if (seg.grip && k < 0.75) {
+        handR = seg.grip.clone().add(new THREE.Vector3(Math.cos(yaw) * -0.18, 0.02, Math.sin(yaw) * 0.18));
+        handL = seg.grip.clone().add(new THREE.Vector3(Math.cos(yaw) * 0.18, 0.02, -Math.sin(yaw) * 0.18));
+        handW = env(k, 0, 0.75, 0.2);
+      }
+    }
   } else if (!after && seg.type === 'turn_to') {
     yaw = seg.yaw0 + angDiff(seg.yaw0, seg.yaw1) * smooth(k);
     pose = mix(sitting(seg.sit0), walkPose(k * Math.PI * 2, 0.35 * Math.sin(Math.PI * k), false), seg.sit0 >= 0 ? 0 : 1);
@@ -639,13 +847,19 @@ export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
       case 'reach': {
         handR = aim;
         handW = e;
-        if (aim && aim.y < 0.75 * h * 0.7) pose.lean = (pose.lean ?? 0) + e * Math.min(1.1, (0.75 * h - aim.y) * 1.1);
-        if (aim && aim.y < 0.35) {
-          pose.drop = (pose.drop ?? 0) + e * 0.25 * h;
-          pose.kneeL = [0.9 * e, 0, 0];
-          pose.kneeR = [0.9 * e, 0, 0];
-          pose.hipL = [-0.8 * e, 0, 0];
-          pose.hipR = [-0.8 * e, 0, 0];
+        if (aim) {
+          const b = bendFor(aim.y, h, seg.sit0 >= 0);
+          pose.lean = (pose.lean ?? 0) + b.lean * e;
+          if (b.squat > 0) {
+            const L = 0.245 * h;
+            const a = Math.acos(Math.max(0.2, (2 * L - b.squat * e) / (2 * L)));
+            pose.hipL = [-a, 0, 0.04];
+            pose.hipR = [-a, 0, -0.04];
+            pose.kneeL = [2 * a, 0, 0];
+            pose.kneeR = [2 * a, 0, 0];
+            pose.ankleL = [-a, 0, 0];
+            pose.ankleR = [-a, 0, 0];
+          }
         }
         look = aim;
         break;
@@ -721,6 +935,22 @@ export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
       case 'look_at':
         look = aim;
         break;
+      case 'crouch': {
+        const L = 0.245 * h;
+        const a = Math.acos(Math.max(0.2, (2 * L - 0.3 * h * e) / (2 * L)));
+        pose.hipL = [-a, 0, 0.06];
+        pose.hipR = [-a, 0, -0.06];
+        pose.kneeL = [2 * a, 0, 0];
+        pose.kneeR = [2 * a, 0, 0];
+        pose.ankleL = [-a, 0, 0];
+        pose.ankleR = [-a, 0, 0];
+        pose.lean = 0.45 * e;
+        pose.shoulderL = [-0.5 * e, 0, 0.1];
+        pose.shoulderR = [-0.5 * e, 0, -0.1];
+        pose.elbowL = [-1.2 * e, 0, 0];
+        pose.elbowR = [-1.2 * e, 0, 0];
+        break;
+      }
       default:
         break;
     }
@@ -730,11 +960,16 @@ export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
     }
     void handL;
   }
-  return { x, z, yaw, pose, handR, handL, handW, look };
+  const moving = !after && ['sit', 'stand_up', 'vault_over', 'climb_onto', 'jump_down', 'jump'].includes(seg.type);
+  const grounded = !moving && (after ? seg.sit1 : seg.sit0) < 0;
+  return { x, y, z, yaw, pose, handR, handL, handW, look, grounded };
 }
 
 /** Script actions that need a target, for the editor. */
 export const ACTIONS: { type: ActionType; target: 'object' | 'actor' | 'any' | 'none'; label: string }[] = [
+  { type: 'climb_onto', target: 'object', label: 'climb onto' }, { type: 'vault_over', target: 'object', label: 'vault over' },
+  { type: 'jump_down', target: 'any', label: 'jump down' }, { type: 'jump', target: 'any', label: 'jump' },
+  { type: 'crouch', target: 'none', label: 'crouch / hide' },
   { type: 'walk_to', target: 'any', label: 'walk to' }, { type: 'run_to', target: 'any', label: 'run to' },
   { type: 'turn_to', target: 'any', label: 'turn to' }, { type: 'look_at', target: 'any', label: 'look at' },
   { type: 'wait', target: 'none', label: 'wait' }, { type: 'sit', target: 'object', label: 'sit (on)' },

@@ -149,7 +149,16 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
     assert body["url"].endswith(".mp4") and body["control"] == "pose"
     lv = next(n for n in sent["wf"].values() if n["class_type"] == "VHS_LoadVideo")
     assert lv["inputs"]["video"].endswith("_pose.mp4")
-    assert "no extra people" in body["prompt"]
+    assert "Exactly 2 people" in body["prompt"] and "Ann" in body["prompt"]
+
+
+def test_grey_guide_prompt_names_the_colours():
+    from app.api.routes.director import guide_prompt
+
+    t = guide_prompt("A sunny street.", {"actors": [{"id": "a", "name": "Ann", "description": "woman in red"},
+                                                    {"id": "b", "description": "tall man"}]}, "grey")
+    assert "blue figure in the guide video is Ann: woman in red" in t and "red figure in the guide video is b" in t
+    assert "not its flat grey" in t and t.strip().endswith("natural light.")
 
 
 def test_props_start_states_and_camera_sides():
@@ -168,3 +177,26 @@ def test_props_start_states_and_camera_sides():
     view = _view({"position": [0, 1.6, 5], "target": [0, 1, 0]})
     assert where_seen(-2, 0, view).startswith("left") and where_seen(2, 0, view).startswith("right")
     assert where_seen(0, 0, view).startswith("centre")
+
+
+def test_missing_actions_are_found_and_asked_for(monkeypatch):
+    from app.models.director import missing_actions
+
+    d = "A woman walks in from the left and puts her bag on the table. A man sitting nearby stands up, waves, and they hug, then both go sit on the sofa."
+    first = {"actors": [{"id": "a"}, {"id": "b", "start_pose": "sitting"}],
+             "actions": [{"actor": "a", "type": "walk_to", "target": "table"}, {"actor": "a", "type": "put_down", "target": "table"},
+                         {"actor": "b", "type": "stand_up"}, {"actor": "b", "type": "wave"}, {"actor": "a", "type": "sit"}]}
+    assert missing_actions(d, Script.model_validate(first)) == ["hug"]
+    second = json.loads(json.dumps(first))
+    second["actions"].insert(4, {"actor": "a", "type": "hug", "target": "b"})
+    replies = [json.dumps(first), json.dumps(second)]
+    seen = []
+
+    async def chat(self, msgs, model=None, fmt=None, on_progress=None, step=""):
+        seen.append(msgs[-1]["content"])
+        return replies.pop(0)
+
+    monkeypatch.setattr(ollama_service.OllamaService, "chat", chat)
+    r = client.post("/api/director/plan", json={"instructions": d, "objects": [{"id": "table", "position": [0, 0, 0], "size": [1, 0.4, 0.6]}]})
+    assert r.status_code == 200, r.text
+    assert "hug" in seen[1] and any(a["type"] == "hug" for a in r.json()["script"]["actions"])

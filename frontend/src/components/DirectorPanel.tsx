@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { SceneHandle, RecordKind } from './SceneView';
 import type { SceneRecord, SceneSpec } from '../types/scene';
-import type { Script } from '../director/types';
+import type { CameraMove, Script } from '../director/types';
+
+const MOVES: [CameraMove, string][] = [
+  ['static', 'locked off'], ['orbit', 'orbit'], ['dolly_in', 'dolly in'], ['dolly_out', 'dolly out'], ['dolly_zoom', 'dolly zoom (vertigo)'],
+  ['crane_up', 'crane up'], ['crane_down', 'crane down'], ['track', 'tracking (side)'], ['follow', 'steadicam follow'],
+  ['low_angle', 'low angle'], ['overhead', 'overhead'],
+];
 import type { Stage } from '../director/stage';
 import { api, errorText, wasStopped, type JobProgress, type Status } from '../services/api';
 
@@ -34,7 +40,8 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
   const [playing, setPlaying] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [captions, setCaptions] = useState<{ actor: string; t0: number; t1: number; text: string }[]>([]);
-  const [guide, setGuide] = useState<'depth' | 'pose'>('depth');
+  const [guide, setGuide] = useState<'grey' | 'depth' | 'pose'>('grey');
+  const [previewShot, setPreviewShot] = useState(true);
   const [sceneCam, setSceneCam] = useState(true);
   const [frame, setFrame] = useState(true);
   const [recording, setRecording] = useState<{ id: string; videos: Record<string, string>; frames: number } | null>(null);
@@ -46,6 +53,10 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
   const sceneId = record?.id ?? null;
   const models = status?.ollama.models ?? [];
   const duration = stage.duration;
+
+  useEffect(() => {
+    stage.previewShot = previewShot;
+  }, [stage, previewShot]);
 
   // Load a saved script for this scene, if there is one.
   useEffect(() => {
@@ -163,15 +174,15 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
     const { w, h } = dims();
     try {
       const rec = await api.directorNewRecording(script, fps, w, h);
-      const pending: Record<string, Blob[]> = { beauty: [], depth: [], pose: [] };
-      const firsts: Record<string, number> = { beauty: 0, depth: 0, pose: 0 };
+      const pending: Record<string, Blob[]> = { beauty: [], grey: [], depth: [], pose: [] };
+      const firsts: Record<string, number> = { beauty: 0, grey: 0, depth: 0, pose: 0 };
       const flush = async (kind: string) => {
         if (!pending[kind].length) return;
         await api.directorAddFrames(rec.id, kind, firsts[kind], pending[kind]);
         firsts[kind] += pending[kind].length;
         pending[kind] = [];
       };
-      const kinds: RecordKind[] = ['beauty', 'depth', 'pose'];
+      const kinds: RecordKind[] = ['beauty', 'grey', 'depth', 'pose'];
       await handle.recordStage({
         stage, width: w, height: h, fps, frames, sceneCamera: sceneCam, frameActors: frame, kinds,
         cancelled: () => r.stop,
@@ -295,6 +306,22 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
             />
             <span className="muted">{fmt(time)} / {fmt(duration)}</span>
           </div>
+          <div className="row">
+            <label>Camera{' '}
+              <select value={script.camera?.move ?? 'static'} disabled={!!busy}
+                onChange={(e) => void use({ ...script, camera: { ...(script.camera ?? {}), move: e.target.value as CameraMove } })}>
+                {MOVES.map(([m, l]) => <option key={m} value={m}>{l}</option>)}
+              </select>
+            </label>
+            <select value={script.camera?.subject ?? ''} disabled={!!busy} title="Who the camera is about"
+              onChange={(e) => void use({ ...script, camera: { ...(script.camera ?? { move: 'static' }), subject: e.target.value || null } })}>
+              <option value="">everyone</option>
+              {script.actors.map((a) => <option key={a.id} value={a.id}>{a.name || a.id}</option>)}
+            </select>
+            <label className="check" style={{ marginTop: 0 }}>
+              <input type="checkbox" checked={previewShot} onChange={(e) => setPreviewShot(e.target.checked)} /> preview in the view
+            </label>
+          </div>
           {caption && <div className="caption"><b>{actorName(caption.actor)}:</b> {caption.text}</div>}
           <details>
             <summary>Edit the script (JSON)</summary>
@@ -341,7 +368,8 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
           <textarea rows={4} value={videoPrompt} onChange={(e) => setVideoPrompt(e.target.value)} placeholder="Who the people are and how they look" />
           <div className="row">
             <label>Guide{' '}
-              <select value={guide} onChange={(e) => setGuide(e.target.value as 'depth' | 'pose')}>
+              <select value={guide} onChange={(e) => setGuide(e.target.value as 'grey' | 'depth' | 'pose')}>
+                <option value="grey">grey set + coloured actors (like a Blender guide)</option>
                 <option value="depth">depth (locks people and room)</option>
                 <option value="pose">pose (locks the people's movement)</option>
               </select>

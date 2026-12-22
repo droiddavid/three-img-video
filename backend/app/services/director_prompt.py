@@ -25,7 +25,20 @@ ACTION_HELP = {
     "handshake": "shake hands with the target actor (both take part)",
     "hug": "hug the target actor (both take part)",
     "clap": "clap hands", "bow": "bow",
+    "climb_onto": "climb up onto the target object (a box, counter, car, wall top...) and stand on it",
+    "vault_over": "run at the target obstacle and vault over it to the other side (parkour)",
+    "jump_down": "jump down from where they stand to the floor (towards 'at' / the target if given)",
+    "jump": "jump (on the spot, or forward towards 'at' / the target, up to 1.5 m)",
+    "crouch": "crouch down low (hide, duck) for 'duration' seconds",
 }
+
+CAMERA_HELP = (
+    "camera.move: 'static' unless the directions ask for a camera move; 'orbit' (circles the subject, amount = "
+    "degrees), 'dolly_in' / 'dolly_out' (moves towards / away, amount = metres), 'dolly_zoom' (vertigo: pulls back "
+    "while zooming in), 'crane_up' / 'crane_down' (rises / sinks, amount = metres), 'track' (moves alongside the "
+    "subject), 'follow' (steadicam behind the subject), 'low_angle' (low camera looking up), 'overhead' (from "
+    "above). camera.subject = the actor the camera is about, or null for everyone."
+)
 
 
 def _view(camera: dict):
@@ -87,6 +100,7 @@ def director_messages(instructions: str, objects: list[dict], floor: dict, camer
         "- leave duration empty unless the directions say how long; the stage times walks by distance and gives "
         "each action a natural length.\n"
         f"- keep the whole film under about {max_seconds:.0f} seconds.\n"
+        f"- {CAMERA_HELP}\n"
         "- video_prompt: one paragraph for the video model describing the people (matching the descriptions), what "
         "they do, and the setting's look. No camera moves.\n"
         "Do only what the user asks, in the order they ask; add small natural moves (turning to face, looking) only "
