@@ -222,10 +222,10 @@ export const api = {
     http.post<{ outputs: MediaFile[] }>('/comfyui/run', { workflow, image_name: imageName, prompt }, { timeout: 20 * 60_000 }).then((r) => r.data),
 
   // ------------------------------------------------------------------ director
-  directorPlan: (args: { instructions: string; objects: unknown[]; floor: unknown; camera: unknown; current?: Script | null; model?: string; maxSeconds?: number; focus?: { time: number; shot: number | null } | null; jobId: string; signal?: AbortSignal }) =>
+  directorPlan: (args: { instructions: string; objects: unknown[]; floor: unknown; camera: unknown; current?: Script | null; model?: string; maxSeconds?: number; focus?: { time: number; shot: number | null } | null; place?: string; jobId: string; signal?: AbortSignal }) =>
     http.post<{ script: Script; elapsed_s: number }>('/director/plan', {
       instructions: args.instructions, objects: args.objects, floor: args.floor, camera: args.camera,
-      current: args.current ?? null, model: args.model || null, max_seconds: args.maxSeconds ?? 30, focus: args.focus ?? null, job_id: args.jobId,
+      current: args.current ?? null, model: args.model || null, max_seconds: args.maxSeconds ?? 30, focus: args.focus ?? null, place: args.place ?? '', job_id: args.jobId,
     }, { timeout: 30 * 60_000, signal: args.signal }).then((r) => r.data),
   directorSaveScript: (sceneId: string, script: Script) => http.put(`/director/scripts/${sceneId}`, script).then((r) => r.data),
   directorLoadScript: (sceneId: string) => http.get<Script>(`/director/scripts/${sceneId}`).then((r) => r.data),

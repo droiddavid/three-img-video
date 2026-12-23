@@ -73,13 +73,63 @@ def where_seen(x: float, z: float, view) -> str:
     return f"{lr}, {depth:.1f} m from camera"
 
 
+LANE_W, PARK_W = 3.3, 2.4  # same as frontend/src/three/street.ts
+
+
+def road_lanes(o: dict) -> list[dict]:
+    """Each lane of a road object, as a line on the floor the director can drive along (world x, z), and which way
+    its traffic goes. Mirrors the frontend road layout (street.ts roadLayout)."""
+    style = str(o.get("style") or "").lower()
+    try:
+        lanes = max(1, min(10, round(float(o.get("count") or 2))))
+    except (TypeError, ValueError):
+        lanes = 2
+    one_way = "one" in style and "way" in style or lanes == 1
+    parking = "park" in style
+    left_hand = "left" in style
+    half = (lanes * LANE_W + (2 * PARK_W if parking else 0)) / 2
+    pos, size = o["position"], o["size"]
+    a = math.radians(float((o.get("rotation") or [0, 0, 0])[1] or 0))
+    length = float(size[2])
+
+    def world(lx: float, lz: float) -> list[float]:
+        return [round(pos[0] + lx * math.cos(a) + lz * math.sin(a), 2), round(pos[2] - lx * math.sin(a) + lz * math.cos(a), 2)]
+
+    def runs(x: float) -> int:
+        return 1 if one_way else (1 if (x < 0) != left_hand else -1)
+
+    xs: list[tuple[float, bool]] = []
+    x = -half
+    if parking:
+        xs.append((x + PARK_W / 2, True))
+        x += PARK_W
+    for _ in range(lanes):
+        xs.append((x + LANE_W / 2, False))
+        x += LANE_W
+    if parking:
+        xs.append((x + PARK_W / 2, True))
+    out = []
+    for cx, parked in xs:
+        d = runs(cx if abs(cx) > 0.01 else -1)
+        same = [c for c, p in xs if not p and runs(c if abs(c) > 0.01 else -1) == d]
+        # count lanes from the driver's right-hand kerb: driving towards d, the right is -x*d (in road axes)
+        order = sorted(same, key=lambda c: c * d) if not parked else []
+        name = ("parking lane" if parked else
+                ("right lane" if order and cx == order[0] else "left lane" if order and cx == order[-1] else "middle lane")
+                if len(order) > 1 else "lane")
+        start, end = (-length / 2, length / 2) if d > 0 else (length / 2, -length / 2)
+        out.append({"lane": f"{name} ({'parked cars' if parked else 'traffic'})", "from": world(cx, start), "to": world(cx, end)})
+    return out
+
+
 def director_messages(instructions: str, objects: list[dict], floor: dict, camera: dict, current: dict | None,
-                      max_seconds: float, focus: dict | None = None) -> list[dict]:
+                      max_seconds: float, focus: dict | None = None, place: str = "") -> list[dict]:
     view = _view(camera or {})
     things = [
         {"id": o["id"], "what": o.get("label") or o.get("kind"), "x": round(o["position"][0], 2),
          "z": round(o["position"][2], 2), "top": round(o["position"][1] + o["size"][1], 2),
-         "size": [round(s, 2) for s in o["size"]], "seen": where_seen(o["position"][0], o["position"][2], view)}
+         "size": [round(s, 2) for s in o["size"]], "seen": where_seen(o["position"][0], o["position"][2], view),
+         **({"lanes": road_lanes(o)} if o.get("kind") == "road" else {})}
         for o in objects
     ]
     actions = "\n".join(f"- {k}: {ACTION_HELP.get(k, k)}" for k in ACTION_TYPES)
@@ -90,8 +140,13 @@ def director_messages(instructions: str, objects: list[dict], floor: dict, camer
         "Write a JSON script:\n"
         "- actors: the cast. One per person the user asks for (kind 'person'), and one per vehicle that moves or "
         "matters to the story (kind 'vehicle': car, bus, bike, boat...; size = [width, height, length] in metres). "
+        "Vehicles drive along a road's lanes: scene objects of kind road list their lanes, each from where its "
+        "traffic starts to where it goes; use those points for start and drive_to. Traffic that is boxed in moves "
+        "slowly, close behind the vehicle in front. "
         "Ids 'a', 'b', ... name = how the user calls them. description = how they look in the final video "
-        "(people: age, build, clothes, hair; vehicles: make, colour), invented if the user gave none. start = [x, z] "
+        "(people: age, build, clothes, hair; vehicles: make, colour), invented if the user gave none. A vehicle "
+        "that is already in scene_objects and moves (or matters) in the story is a cast member too: give it "
+        "replaces = that object's id, and it starts exactly there. start = [x, z] "
         "floor point where they begin, inside the floor area, not inside objects, in front of the camera; or "
         "start_near = an object id. facing in degrees (0 = away from the camera, 180 = towards it). start_pose = "
         "'sitting' if they are seated when the film starts (with start_near = the seat). enters_from = 'left' / "
@@ -118,6 +173,11 @@ def director_messages(instructions: str, objects: list[dict], floor: dict, camer
         "floor_area": floor,
         "camera": camera,
     }
+    if place.strip():
+        user["the_place"] = place.strip()
+        user["place_note"] = ("This is how the user described the place. Anything in it that moves or acts (traffic, a "
+                              "bus pulling in, a crowd walking) belongs in the film too: give it cast members and "
+                              "actions, using the scene object it stands for (replaces) when one is on the stage.")
     if current:
         user["current_script"] = current
         user["note"] = ("The directions are a correction to the current script. Change only what they ask for and "

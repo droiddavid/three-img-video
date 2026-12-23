@@ -13,6 +13,8 @@ export interface Actor {
   kind?: 'person' | 'vehicle';
   /** Vehicles: width, height, length in metres. */
   size?: [number, number, number] | null;
+  /** A scene object this cast member is (a parked bus that drives off): it starts there and the fixed one is hidden. */
+  replaces?: string | null;
   height?: number;
   /** Floor point [x, z]. */
   start?: [number, number];

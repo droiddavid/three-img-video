@@ -2,6 +2,7 @@
 is a scene object id, another actor or a floor point, never something specific to one kind of room."""
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -21,6 +22,7 @@ class Actor(BaseModel):
     description: str = ""  # how they look in the final video (clothes, age, hair / make, colour): goes into the video prompt
     kind: Literal["person", "vehicle"] = "person"
     size: list[float] | None = None  # vehicles: width, height, length in metres
+    replaces: str | None = None  # a scene object this cast member is (a parked bus that drives off): it starts there
     height: float = Field(1.72, ge=0.9, le=2.2)
     start: list[float] = Field(default_factory=lambda: [0.0, 0.0])  # floor point [x, z]
     start_near: str | None = None  # or: next to this scene object / actor
@@ -129,7 +131,7 @@ ShotSide = Literal["front", "left", "right", "behind", "audience"]
 SHOT_SIDES: tuple[str, ...] = ShotSide.__args__  # type: ignore[attr-defined]
 # The lens each shot size gets when the script names none (35 mm full-frame equivalent).
 DEFAULT_LENS = {"extreme_wide": 18, "wide": 24, "full": 35, "medium": 50, "close_up": 85, "extreme_close_up": 100}
-MAX_SHOT_S = 15.0  # one MiniMax H3 clip
+MAX_SHOT_S = 8.0  # one MiniMax H3 clip (short clips are much faster on an 8 GB card)
 
 
 def _pick(v, allowed: tuple[str, ...], default: str, aliases: dict[str, str] | None = None) -> str:
@@ -224,6 +226,7 @@ class Script(BaseModel):
             acts.append(a)
         actors = [x if (not x.start_near or x.start_near in object_ids or x.start_near in ids)
                   else x.model_copy(update={"start_near": None}) for x in self.actors]
+        actors = [x if not x.replaces or x.replaces in object_ids else x.model_copy(update={"replaces": None}) for x in actors]
         cam = self.camera
         if cam.subject and cam.subject not in ids:
             cam = cam.model_copy(update={"subject": None})
@@ -260,6 +263,54 @@ _CUES: dict[str, str] = {
 }
 
 
+VEHICLE_WORDS = re.compile(r"\b(car|cars|bus|buses|coach|truck|lorry|van|taxi|cab|tram|train|bike|bicycle|motorbike|"
+                           r"motorcycle|scooter|boat|ship|tractor|ambulance|jeep|suv|pickup|minibus|trolley|vehicle)\b", re.I)
+
+
+# a vehicle word that names a place or a thing for vehicles ("bus stop", "car park", "bike rack") is not a vehicle
+_NOT_VEHICLE = re.compile(r"\b(stop|station|shelter|lane|park|parking|rack|depot|garage|wash|shed|house|sign|seat|stand|"
+                          r"port|yard|track|tracks|lift|ramp|bay|space|spot)\b", re.I)
+
+
+def _vehicle_words(label: str) -> set[str]:
+    out = set()
+    for m in VEHICLE_WORDS.finditer(label):
+        if not _NOT_VEHICLE.match(label[m.end():].lstrip(" _-")):
+            out.add(m.group(1).lower())
+    return out
+
+
+def cast_scene_vehicles(script: "Script", objects: list[dict], text: str) -> "Script":
+    """Vehicles the story moves that already stand on the stage (a bus from the place description) become the cast
+    member that drives, instead of a fixed box plus a second, moving one. Matched by being a vehicle named in the
+    directions, or standing where the vehicle actor starts. Works for any kind of vehicle and scene."""
+    taken = {a.replaces for a in script.actors if a.replaces}
+    out = []
+    for a in script.actors:
+        if a.kind != "vehicle" or a.replaces:
+            out.append(a)
+            continue
+        words = set(VEHICLE_WORDS.findall(f"{a.name} {a.description} {a.id}".lower()))
+        best, bd = None, 1e9
+        for o in objects:
+            oid = str(o.get("id"))
+            label = f"{o.get('label') or ''} {o.get('kind') or ''} {oid}".lower()
+            kinds = _vehicle_words(label)
+            if oid in taken or not kinds:
+                continue
+            pos = o.get("position") or [0, 0, 0]
+            d = ((pos[0] - a.start[0]) ** 2 + (pos[2] - a.start[1]) ** 2) ** 0.5
+            same = bool(words & kinds)
+            score = d - (50 if same else 0)
+            if (same or d < 3.0) and score < bd:
+                best, bd = oid, score
+        if best:
+            taken.add(best)
+            a = a.model_copy(update={"replaces": best})
+        out.append(a)
+    return script.model_copy(update={"actors": out})
+
+
 def missing_actions(instructions: str, script: "Script") -> list[str]:
     """Actions the directions plainly ask for that the script doesn't contain (a check on the model)."""
     import re
@@ -292,6 +343,7 @@ def script_schema() -> dict:
             "actors": {"type": "array", "items": {"type": "object", "properties": {
                 "id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"},
                 "kind": {"type": "string", "enum": ["person", "vehicle"]},
+                "replaces": {"type": ["string", "null"]},
                 "size": {"type": ["array", "null"], "items": {"type": "number"}},
                 "height": {"type": "number"}, "start": {"type": "array", "items": {"type": "number"}},
                 "start_near": {"type": ["string", "null"]}, "facing": {"type": "number"},

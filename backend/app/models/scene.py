@@ -18,6 +18,8 @@ ObjectKind = Literal[
     "terrain", "water", "rock", "tree", "bush", "forest", "path",
     # buildings (procedural, detailed)
     "castle", "keep", "tower", "castle_wall", "gatehouse", "house",
+    # streets (procedural): a road with lanes, kerbs and pavements; a roofed shelter; a parked or standing vehicle
+    "road", "shelter", "vehicle",
     # primitives
     "box", "sphere", "cylinder", "cone", "torus", "plane",
     # measured from a photo (photo-to-3D): a mesh file, not designed by the language model

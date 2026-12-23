@@ -247,7 +247,7 @@ function isFloor(o: SceneObject) {
 /** Things people walk around: anything standing on the floor with some height that isn't floor covering, the
  * floor itself or the view outside. Hanging things (lights, wall cabinets) are left out by their height. */
 export function isObstacle(o: SceneObject) {
-  if (isFloor(o) || NOT_OBSTACLE.test(o.label) || NOT_OBSTACLE.test(o.id) || o.kind === 'ceiling') return false;
+  if (isFloor(o) || NOT_OBSTACLE.test(o.label) || NOT_OBSTACLE.test(o.id) || o.kind === 'ceiling' || o.kind === 'road') return false;
   if (o.kind === 'mesh' && /\bwall\b/i.test(o.label)) return false; // measured walls: the floor outline stops people
   return o.position[1] < 0.6 && o.size[1] > 0.12;
 }

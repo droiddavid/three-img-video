@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 from app.core import jobs
 from app.core.config import settings
 from app.core.files import media_url, new_name
-from app.models.director import GUIDE_COLOURS, Script, missing_actions, script_schema
+from app.models.director import GUIDE_COLOURS, Script, cast_scene_vehicles, missing_actions, script_schema
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
 from app.services import auto_refs, shot_list
 from app.services.comfyui_workflows import (
@@ -44,6 +44,7 @@ class PlanRequest(BaseModel):
     model: str | None = None
     max_seconds: float = Field(30, ge=3, le=120)
     focus: dict | None = None  # a typed correction made while paused: {"time": seconds, "shot": index}
+    place: str = Field("", max_length=4000)  # how the user described the place (what moves there is cast too)
     job_id: str = ""
 
 
@@ -59,7 +60,7 @@ async def plan(req: PlanRequest):
     async def work() -> dict:
         msgs = director_messages(req.instructions, objects, req.floor, req.camera,
                                  req.current.model_dump() if req.current else None, req.max_seconds,
-                                 req.focus)
+                                 req.focus, req.place)
         last = ""
         asked_missing = False
         best: Script | None = None
@@ -88,14 +89,14 @@ async def plan(req: PlanRequest):
                 continue
             if missing and best is not None and len(missing_actions(req.instructions, best)) < len(missing):
                 script = best
-            out = script.validated(ids)
+            out = cast_scene_vehicles(script, objects, f"{req.place} {req.instructions}").validated(ids)
             left = missing_actions(req.instructions, out)
             if left:
                 out = out.model_copy(update={"notes": out.notes + ["The directions mention " + ", ".join(left)
                                                                      + " but the script has no such action; add it in the editor."]})
             return out.model_dump()
         if best is not None:
-            return best.validated(ids).model_dump()
+            return cast_scene_vehicles(best, objects, f"{req.place} {req.instructions}").validated(ids).model_dump()
         raise OllamaError(f"The model did not return a usable script: {last}")
 
     try:
@@ -463,16 +464,19 @@ async def make_video(
             await _padded(d / "grey.mp4", grey_copy)
             blockout_name = await svc.upload_image(grey_copy)
         w, h = int(meta.get("width") or 864), int(meta.get("height") or 480)
+        if n_steps <= 4:  # quick test: a smaller picture too (about half the pixels)
+            w, h = max(256, int(w * 0.72) // 32 * 32), max(160, int(h * 0.72) // 32 * 32)
         fps = float(meta.get("fps") or 24)
         total = int(meta.get("frames") or 124)
         shots = shot_list.resolved(script, total / fps)
-        clips = shot_list.segments(shots, fps, total)
+        clips = shot_list.segments(shots, fps, total, max_frames=max(22, min(362, settings.h3_clip_frames)))
         names = shot_list.names_of(script)
         texts, parts = [], []
         lighter: list[str] = []  # what had to be made lighter for the GPU, said plainly in the result
         # out of GPU memory: try again lighter, always keeping the blockout as <Video 1>
-        tries = [(1.0, True, ""), (0.5, True, "the blockout was sent at half size"),
-                 (0.5, False, "the blockout was sent at half size and without the extra ControlNet guide")]
+        # the blockout only has to show cuts, positions and timing: half size is plenty and 4x less work for H3
+        tries = [(0.5, True, ""), (0.35, True, "the blockout was sent smaller"),
+                 (0.35, False, "the blockout was sent smaller and without the extra ControlNet guide")]
         for ci, seg in enumerate(clips):
             n = seg["f1"] - seg["f0"]
             length = shot_list.h3_length(n)
@@ -509,7 +513,7 @@ async def make_video(
                     if oom:
                         raise ComfyUIError(
                             f"Clip {ci + 1} could not be made with the blockout as its reference video: the graphics card "
-                            "ran out of memory even at half size. Nothing was skipped. Try Quick test, a shorter film, or "
+                            "ran out of memory even with a small blockout. Nothing was skipped. Try Quick test, a shorter film, or "
                             "close other programs that use the graphics card, then make the movie again.") from e
                     raise
             files = [f for f in await svc.download_outputs(hist, d) if f.suffix.lower() in (".mp4", ".webm", ".mov")]

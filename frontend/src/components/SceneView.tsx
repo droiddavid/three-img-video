@@ -214,7 +214,7 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
       }
     }
     built.forEach((g) => {
-      if (g.userData.revealed) g.visible = !g.userData.cutaway;
+      if (g.userData.revealed) g.visible = !g.userData.cutaway && !g.userData.castHidden;
     });
   };
 
@@ -295,7 +295,7 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
       }
       const k = Math.min(1, local);
       if (k < 1) finished = false;
-      g.visible = !g.userData.cutaway;
+      g.visible = !g.userData.cutaway && !g.userData.castHidden;
       g.userData.revealed = true;
       if (g.userData.kind === 'terrain') return;
       g.scale.setScalar(Math.max(0.001, easeOutBack(k)));

@@ -68,3 +68,46 @@ def test_blockout_goes_to_h3_as_its_reference_video():
     assert r2v["ref_videos.ref_video_0"] == ["21", 0] and wf["21"]["inputs"]["skip_first_frames"] == 288
     wf2 = h3_control_video_workflow(**{**kw, "control_video_name": "d.mp4"}, blockout_video_name="g.mp4", use_control=False)
     assert "22" not in wf2 and wf2["24"]["inputs"]["video"] == "g.mp4" and wf2["11"]["inputs"]["model"] == ["3", 0]
+
+
+def test_eight_second_clips_still_cut_at_cuts():
+    shots = shot_list.resolved(_script(), 20.0)
+    segs = shot_list.segments(shots, 24, 480, max_frames=192)
+    assert all(s["f1"] - s["f0"] <= 192 for s in segs) and segs[-1]["f1"] == 480
+    assert segs[0]["f1"] == 72  # shots 1 (3 s) then 2 (6 s) would be 9 s: the first clip ends at the cut
+
+
+def test_a_bus_on_the_stage_becomes_the_moving_cast_member():
+    from app.models.director import cast_scene_vehicles
+    objects = [{"id": "bus_1", "label": "city bus", "kind": "box", "position": [6, 0, -10], "size": [2.5, 3, 12]},
+               {"id": "car_2", "label": "parked car", "kind": "box", "position": [0, 0, 0], "size": [1.8, 1.5, 4.5]},
+               {"id": "kiosk", "label": "bus stop shelter", "kind": "box", "position": [9, 0, -3], "size": [3, 2.5, 1.5]}]
+    s = Script.model_validate({"actors": [{"id": "a"}, {"id": "b", "kind": "vehicle", "name": "the bus", "start": [0, 0]}]})
+    out = cast_scene_vehicles(s, objects, "the bus pulls away").validated({o["id"] for o in objects})
+    assert out.actors[1].replaces == "bus_1" and out.actors[0].replaces is None
+
+
+def test_a_road_tells_the_director_its_lanes_and_their_direction():
+    from app.services.director_prompt import director_messages, road_lanes
+
+    road = {"id": "main_street", "kind": "road", "label": "street", "position": [0, 0, 0], "size": [24, 0.15, 80],
+            "rotation": [0, 0, 0], "count": 4, "style": "parking"}
+    lanes = road_lanes(road)
+    assert len(lanes) == 6
+    assert [l["lane"].split(" (")[0] for l in lanes].count("parking lane") == 2
+    # right-hand traffic: the -x half runs towards +z, and its right lane is the one beside the parked cars
+    right = [l for l in lanes if l["lane"].startswith("right lane")]
+    assert len(right) == 2
+    plus = next(l for l in right if l["to"][1] > l["from"][1])
+    assert plus["from"][0] < 0 and abs(plus["from"][0] - (-(4 * 3.3 + 4.8) / 2 + 2.4 + 1.65)) < 0.01
+    # a road turned 90 degrees runs along x
+    turned = road_lanes({**road, "rotation": [0, 90, 0]})
+    assert all(abs(l["from"][1] - l["to"][1]) < 0.01 for l in turned)
+    msgs = director_messages("the bus drives off", [road], {}, {}, None, 20, None, "a busy street")
+    assert '"lanes"' in msgs[1]["content"] and "a busy street" in msgs[1]["content"]
+
+
+def test_streets_are_scene_kinds():
+    from app.models.scene import DESIGN_KINDS
+
+    assert {"road", "shelter", "vehicle"} <= set(DESIGN_KINDS)

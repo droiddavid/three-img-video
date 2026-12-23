@@ -157,9 +157,9 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
     try {
       const res = await api.directorPlan({
         instructions: words,
-        objects: spec.objects.map((o) => ({ id: o.id, label: o.label, kind: o.kind, position: o.position, size: o.size })),
+        objects: spec.objects.map((o) => ({ id: o.id, label: o.label, kind: o.kind, position: o.position, size: o.size, rotation: o.rotation, count: o.count, style: o.style })),
         floor, camera: spec.camera, current: correction ? { ...script!, shots } : null, model: undefined,
-        maxSeconds: length, focus: at != null ? { time: at, shot: stage.shotAt(at) } : null,
+        maxSeconds: length, focus: at != null ? { time: at, shot: stage.shotAt(at) } : null, place: placeText,
         jobId: r.id, signal: r.abort.signal,
       });
       unpoll();
@@ -240,8 +240,9 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
   };
 
   const duration = film ? film.frames / film.fps : stage.duration;
-  const clips = Math.max(1, Math.ceil(duration / 15));
-  const estimate = clips * (quality === 'fast' ? 4 : 8) * 2.5;
+  // clips of up to 8 s, cut where the film cuts; per clip about 3 min to load H3, then each step (rough, 8 GB card)
+  const clips = Math.max(1, Math.ceil(duration / 7));
+  const estimate = clips * (3 + (quality === 'fast' ? 4 * 1.5 : 8 * 3));
   const shotNow = shots.length ? stage.shotAt(time) : -1;
   const canGo = (s: Step) => s === 1 || (s === 2 && hasPlace) || (s === 3 && !!script) || (s === 4 && !!film);
   const seek = (t: number) => {
@@ -392,7 +393,7 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
             <button className={`chip ${quality === 'fast' ? 'active' : ''}`} onClick={() => setQuality('fast')}>Quick test</button>
             <button className={`chip ${quality === 'better' ? 'active' : ''}`} onClick={() => setQuality('better')}>Best</button>
           </div>
-          <p className="muted">{clock(duration)} of film in {clips} {clips === 1 ? 'part' : 'parts'}: about {Math.round(estimate)} minutes on this computer.</p>
+          <p className="muted">{clock(duration)} of film in {clips} {clips === 1 ? 'part' : 'parts'}: roughly {Math.round(estimate)} minutes on this computer.</p>
           <details open={advanced} onToggle={(e) => setAdvanced((e.target as HTMLDetailsElement).open)}>
             <summary>Advanced</summary>
             <label className="row">Guide

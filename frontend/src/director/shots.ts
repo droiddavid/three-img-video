@@ -7,7 +7,7 @@ import type { Script, ShotSize, ShotSpec } from './types';
 
 /** The lens each shot size gets when the script names none (35 mm full-frame equivalent), as in the backend. */
 export const DEFAULT_LENS: Record<ShotSize, number> = { extreme_wide: 18, wide: 24, full: 35, medium: 50, close_up: 85, extreme_close_up: 100 };
-export const MAX_SHOT_S = 15;
+export const MAX_SHOT_S = 8;
 const MIN_SHOT_S = 1.0;
 
 const SIZE_WORDS: Record<ShotSize, string> = {

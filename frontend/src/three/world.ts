@@ -1,3 +1,4 @@
+import { roadTop } from './street';
 import * as THREE from 'three';
 import type { SceneObject } from '../types/scene';
 import { fbm, hashString, smoothstep } from './procedural';
@@ -15,7 +16,7 @@ export interface World {
 }
 
 const DEG = Math.PI / 180;
-const NON_BLOCKING = new Set(['terrain', 'forest', 'path', 'plane', 'floor', 'rug', 'tree', 'bush']);
+const NON_BLOCKING = new Set(['terrain', 'forest', 'path', 'plane', 'floor', 'rug', 'tree', 'bush', 'road']);
 
 /** Plateau radius (0..1 of the footprint) for each terrain style. */
 function plateau(style: string) {
@@ -121,6 +122,21 @@ function floorY(f: SceneObject) {
  * (attach = "wall" / "ceiling") keep a height in the air. Nothing here depends on the kind of scene.
  * Returns the final world y of every object's base, by id.
  */
+/** The highest terrain point under an object's footprint (sampled every 2 m). */
+function highestGroundUnder(o: SceneObject, world: World) {
+  const a = (o.rotation[1] ?? 0) * (Math.PI / 180);
+  const [w, , d] = o.size;
+  let best = -Infinity;
+  for (let lx = -w / 2; lx <= w / 2 + 0.01; lx += Math.min(2, w / 2)) {
+    for (let lz = -d / 2; lz <= d / 2 + 0.01; lz += Math.min(2, d / 2)) {
+      const x = o.position[0] + lx * Math.cos(a) + lz * Math.sin(a);
+      const z = o.position[2] - lx * Math.sin(a) + lz * Math.cos(a);
+      best = Math.max(best, world.heightAt(x, z));
+    }
+  }
+  return best;
+}
+
 export function settle(objects: SceneObject[], world: World): Map<string, number> {
   const out = new Map<string, number>();
   const placed: { o: SceneObject; top: number }[] = [];
@@ -129,7 +145,9 @@ export function settle(objects: SceneObject[], world: World): Map<string, number
     let best = world.hasTerrain ? world.heightAt(x, z) : 0;
     for (const p of placed) {
       if (p.o === o || NOT_SUPPORT.has(p.o.kind) || !footprintContains(p.o, x, z)) continue;
-      if (p.top <= limit && p.top > best) best = p.top;
+      // a road is low in the middle (the carriageway) and kerb-high on its pavements
+      const top = p.o.kind === 'road' ? p.top - p.o.size[1] + roadTop(p.o, toLocal(p.o, x, z)[0]) : p.top;
+      if ((top <= limit || p.o.kind === 'road') && top > best) best = top; // whatever stands on a road rests on it
     }
     return best;
   };
@@ -146,6 +164,7 @@ export function settle(objects: SceneObject[], world: World): Map<string, number
     let fy: number;
     if (o.kind === 'terrain' || o.kind === 'forest' || o.kind === 'path' || o.kind === 'mesh') fy = y; // measured or laid out: keep as is
     else if (o.kind === 'floor') fy = floorY(o);
+    else if (o.kind === 'road' && world.hasTerrain) fy = highestGroundUnder(o, world); // a rigid slab rests on the bumps
     else if (o.on && objects.some((t) => t.id === o.on && t.kind === 'terrain')) fy = world.heightAt(x, z) + Math.max(0, y);
     else {
       const attach = (o.attach ?? DEFAULT_ATTACH[o.kind] ?? (o.kind === 'ceiling' ? 'ceiling' : 'none')).toLowerCase();

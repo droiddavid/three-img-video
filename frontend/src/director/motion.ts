@@ -249,9 +249,16 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     if (a.kind === 'vehicle') {
       // vehicles stand where the script puts them (roads aren't on the walk map), facing their way
       let vp: [number, number] = a.start ? [a.start[0], a.start[1]] : [i * 3, 0];
-      if (a.enters_from) vp = edgeSpot(a.enters_from, i);
+      let vyaw = Math.PI - ((a.facing ?? 0) * Math.PI) / 180;
+      const was = a.replaces ? nav.footprints.get(a.replaces) : undefined;
+      if (was) {
+        // exactly where the scene's own vehicle stands, along its long side, the end nearest the script's facing
+        vp = [was.cx, was.cz];
+        const along = was.hx >= was.hz ? Math.atan2(Math.cos(was.a), -Math.sin(was.a)) : was.a;
+        vyaw = Math.abs(angDiff(along, vyaw)) <= Math.PI / 2 ? along : along + Math.PI;
+      } else if (a.enters_from) vp = edgeSpot(a.enters_from, i);
       else if (a.start_near && fp(a.start_near)) vp = [fp(a.start_near)!.cx, fp(a.start_near)!.cz];
-      states.set(a.id, { pos: vp, yaw: Math.PI - ((a.facing ?? 0) * Math.PI) / 180, t: 0, sit: -1, holding: null, seat: null, y: 0 });
+      states.set(a.id, { pos: vp, yaw: vyaw, t: 0, sit: -1, holding: null, seat: null, y: 0 });
       tracks.set(a.id, []);
       return;
     }

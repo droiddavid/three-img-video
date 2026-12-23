@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import type { SceneObject } from '../types/scene';
 import { buildCastle, buildCastleWall, buildGatehouse, buildHouse, buildKeep, buildPath, buildTower, buildWater } from './buildings';
 import { groundTexture } from './procedural';
+import { buildRoad, buildShelter } from './street';
+import { makeVehicle } from './vehicles';
 import { buildBush, buildForest, buildRock, buildTree } from './vegetation';
 import { buildTerrain, makeWorld, settle, type World } from './world';
 
@@ -75,6 +77,12 @@ const builders: Record<string, Builder> = {
   castle_wall: (o, g) => buildCastleWall(o, g),
   gatehouse: (o, g) => buildGatehouse(o, g),
   house: (o, g) => buildHouse(o, g),
+  road: (o, g) => buildRoad(o, g),
+  shelter: (o, g) => buildShelter(o, g),
+  vehicle: (o, g) => {
+    // front towards +z; size = [width, height, length]
+    g.add(makeVehicle([o.size[0], o.size[1], o.size[2]], o.color && o.color !== '#cccccc' ? o.color : '#8d9196'));
+  },
 
   floor: (o, g, tex) => {
     const [w, h, d] = o.size;

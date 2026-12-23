@@ -5,6 +5,7 @@ export type ObjectKind =
   | 'sofa' | 'chair' | 'table' | 'bed' | 'shelf' | 'cabinet' | 'lamp' | 'plant' | 'rug' | 'picture' | 'tv'
   | 'terrain' | 'water' | 'rock' | 'tree' | 'bush' | 'forest' | 'path'
   | 'castle' | 'keep' | 'tower' | 'castle_wall' | 'gatehouse' | 'house'
+  | 'road' | 'shelter' | 'vehicle'
   | 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus' | 'plane'
   | 'mesh';
 

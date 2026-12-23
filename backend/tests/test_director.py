@@ -412,7 +412,7 @@ def test_out_of_memory_keeps_the_blockout_as_video_1(monkeypatch):
         assert "ref_videos.ref_video_0" in r2v and "<Video 1> is the grey blockout" in r2v["prompt"]
     last = sent["wfs"][-1]
     assert last["24"]["inputs"]["custom_width"] == 64 and "22" not in last  # half size, no ControlNet
-    assert "half size" in r.json()["lighter"][0]
+    assert "smaller" in r.json()["lighter"][0]
 
 
 def test_out_of_memory_everywhere_stops_and_says_so(monkeypatch):
