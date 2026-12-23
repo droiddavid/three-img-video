@@ -277,11 +277,19 @@ def h3_control_video_workflow(
     steps: int | None = None,
     seed: int | None = None,
     fps: float = 24.0,
+    skip_frames: int = 0,
+    blockout_video_name: str | None = None,
+    use_control: bool = True,
+    blockout_scale: float = 1.0,
+    prefix: str = "three_img_video/director",
 ) -> dict:
     """Local MiniMax H3 'paints over' a rendered animation: the control video (grey set, depth or pose, from the
     three.js stage) fixes where every person is and how they move; the reference pictures (character sheets, objects,
     the place) give the look. reference_names[i] is <Picture i+1> in the prompt (up to 9).
-    Nodes: ModelPatchLoader + MiniMaxH3FunControlNetApply (ComfyUI's MiniMax H3 Fun ControlNet Union)."""
+    Nodes: ModelPatchLoader + MiniMaxH3FunControlNetApply (ComfyUI's MiniMax H3 Fun ControlNet Union).
+    blockout_video_name: the grey blockout, also given to H3 as its native reference video (<Video 1> in the prompt),
+    so the model sees the cuts, lenses and moves it has to copy. skip_frames: where this clip starts in the videos
+    (a long film is made as several clips). use_control=False drops the Fun ControlNet (reference video only)."""
     seed = random.randint(0, 2**48) if seed is None else seed
     steps = steps or (4 if turbo_lora else 20)
     length = h3_control_length(length)
@@ -293,7 +301,7 @@ def h3_control_video_workflow(
         "20": {"class_type": "ModelPatchLoader", "inputs": {"name": controlnet_patch}},
         "21": {"class_type": "VHS_LoadVideo", "inputs": {
             "video": control_video_name, "force_rate": fps, "custom_width": width, "custom_height": height,
-            "frame_load_cap": length, "skip_first_frames": 0, "select_every_nth": 1}},
+            "frame_load_cap": length, "skip_first_frames": int(skip_frames), "select_every_nth": 1}},
         "22": {"class_type": "MiniMaxH3FunControlNetApply", "inputs": {
             "model": base, "model_patch": ["20", 0], "vae": ["5", 0], "strength": strength,
             "start_percent": 0.0, "end_percent": end_percent, "control_video": ["21", 0]}},
@@ -311,6 +319,24 @@ def h3_control_video_workflow(
             "images": ["13", 0], "frame_rate": fps, "loop_count": 0, "filename_prefix": "three_img_video/director",
             "format": "video/h264-mp4", "pingpong": False, "save_output": True}},
     }
+    if blockout_video_name:
+        if blockout_video_name == control_video_name and blockout_scale >= 1.0:
+            wf["7"]["inputs"]["ref_videos.ref_video_0"] = ["21", 0]
+        else:
+            wf["24"] = {"class_type": "VHS_LoadVideo", "inputs": {
+                "video": blockout_video_name, "force_rate": fps,
+                # a smaller copy of the blockout costs the GPU less memory (it is a guide, not the picture)
+                "custom_width": max(64, int(width * blockout_scale) // 32 * 32),
+                "custom_height": max(64, int(height * blockout_scale) // 32 * 32),
+                "frame_load_cap": length, "skip_first_frames": int(skip_frames), "select_every_nth": 1}}
+            wf["7"]["inputs"]["ref_videos.ref_video_0"] = ["24", 0]
+    if not use_control:
+        del wf["22"], wf["20"]
+        if not blockout_video_name:
+            del wf["21"]
+        for k in ("10", "11"):
+            wf[k]["inputs"]["model"] = base
+    wf["23"]["inputs"]["filename_prefix"] = prefix
     for i, name in enumerate(reference_names[:9]):
         wf[f"30{i}"] = {"class_type": "LoadImage", "inputs": {"image": name}}
         wf["7"]["inputs"][f"ref_images.ref_image_{i}"] = [f"30{i}", 0]

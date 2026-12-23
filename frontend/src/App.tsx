@@ -6,6 +6,7 @@ import ImagesTab, { type ImageBatch } from './components/ImagesTab';
 import PlanPanel from './components/PlanPanel';
 import MediaPanel from './components/MediaPanel';
 import DirectorPanel from './components/DirectorPanel';
+import MovieMaker from './components/MovieMaker';
 import { Stage as DirectorStage } from './director/stage';
 import RefinePanel, { type RefineSettings, type RoundView } from './components/RefinePanel';
 import { api, errorText, wasStopped, type JobProgress, type MediaFile, type Status } from './services/api';
@@ -78,6 +79,9 @@ export default function App() {
   const [overlayOpacity, setOverlayOpacity] = useState(0.5);
   const [full3d, setFull3d] = useState(false);
   const [rounds, setRounds] = useState<RoundView[]>([]);
+  // Simple (the step-by-step movie maker) or Advanced (every tool, as before). Remembered.
+  const [advancedUI, setAdvancedUI] = useState(() => localStorage.getItem('ui') === 'advanced');
+  useEffect(() => localStorage.setItem('ui', advancedUI ? 'advanced' : 'simple'), [advancedUI]);
   const [bestRound, setBestRound] = useState<number | null>(null);
   const [refineMsg, setRefineMsg] = useState<string | null>(null);
   const [instant, setInstant] = useState(false);
@@ -89,6 +93,7 @@ export default function App() {
 
   // Director: the mannequins live in one Stage that the 3D view draws every frame.
   const director = useMemo(() => new DirectorStage(), []);
+  if (import.meta.env.DEV) (window as unknown as { __stage: DirectorStage }).__stage = director; // for browser tests
   const [refAspect, setRefAspect] = useState<number | null>(null);
   useEffect(() => {
     if (!images[0]) return setRefAspect(null);
@@ -444,6 +449,54 @@ export default function App() {
     }
   };
 
+  /** Movie maker step 1: a picture is measured into a grey-box stage; words alone are designed by the AI. */
+  const buildPlace = async (text: string, picture: File | null) => {
+    const model = status?.ollama.default_model ?? '';
+    if (picture) {
+      setImages([picture]);
+      await buildFromPhoto({ image: picture, prompt: text, model, full3d: false });
+    } else {
+      setImages([]);
+      await submit({ prompt: text, instructions: '', model, images: [], refine: false });
+    }
+  };
+
+  const modeSwitch = (
+    <button className="mode-switch" onClick={() => setAdvancedUI(!advancedUI)}
+      title={advancedUI ? 'Back to the step-by-step movie maker' : 'Show every tool (for experts)'}>
+      {advancedUI ? 'Simple' : 'Advanced'}
+    </button>
+  );
+
+  if (!advancedUI) {
+    return (
+      <div className="layout simple">
+        <main className="viewport">
+          <div className="viewport-body">
+            <SceneView spec={spec} buildKey={buildKey} imageUrls={imageUrls} handleRef={sceneRef} instant={instant} stage={director}
+              onBuilt={() => {
+                setStage('presenting');
+                builtResolve.current?.();
+                builtResolve.current = null;
+              }} />
+            {job && (
+              <JobCard title={job.title} startedAt={job.startedAt} steps={job.steps} detail={job.detail} pct={job.pct}
+                note={job.note} stopping={job.stopping} onStop={stopNow} />
+            )}
+            {error && <div className="banner error-banner">{error}</div>}
+            {!status && <div className="banner">Backend offline. Start it on :8002 (see README).</div>}
+          </div>
+        </main>
+        <aside className="right">
+          <MovieMaker status={status} spec={spec} record={record} stage={director} sceneRef={sceneRef}
+            placePicture={images[0] ?? null} onPlacePicture={(f) => setImages(f ? [f] : [])}
+            onBuildPlace={buildPlace} buildingPlace={stage === 'conceiving' || photoBusy} aspect={refAspect} />
+          {modeSwitch}
+        </aside>
+      </div>
+    );
+  }
+
   return (
     <div className="layout">
       <aside className="left">
@@ -552,6 +605,7 @@ export default function App() {
         </div>
       </main>
       <aside className="right">
+        {modeSwitch}
         <PlanPanel
           spec={spec}
           record={record}

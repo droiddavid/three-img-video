@@ -1,8 +1,9 @@
 import * as THREE from 'three';
 import type { SceneObject } from '../types/scene';
 import { makeMannequin, type Mannequin } from './mannequin';
-import { compile, evaluate, type Plan } from './motion';
-import type { Prop, Shot } from './types';
+import { CAR, compile, evaluate, type Plan } from './motion';
+import type { Prop, Shot, ShotSpec } from './types';
+import { resolveShots, shotIndexAt, ShotCamera } from './shots';
 import { buildNav, type NavGrid } from './nav';
 import type { Script } from './types';
 
@@ -26,6 +27,12 @@ export class Stage {
   playing = false;
   onTime?: (t: number) => void;
   private actors = new Map<string, Mannequin>();
+  /** Vehicles in the cast (grey boxes on wheels). */
+  private cars = new Map<string, THREE.Group>();
+  /** The shot list fitted to the animation (always at least one shot). */
+  shots: ShotSpec[] = [];
+  private shotCam: { key: string; cam: ShotCamera } | null = null;
+  private script: Script | null = null;
   private moved = new Map<string, { obj: THREE.Object3D; pos: THREE.Vector3; parent: THREE.Object3D | null }>();
   private scene: THREE.Scene | null = null;
   private shot: Shot = { move: 'static' };
@@ -53,11 +60,26 @@ export class Stage {
     const heights = new Map(objects.map((o) => [o.id, { y: o.position[1], h: o.size[1] }]));
     this.group.clear();
     this.actors.clear();
+    this.cars.clear();
+    this.shotCam = null;
+    this.script = script;
     this.shot = script.camera ?? { move: 'static' };
     this.actorOrder = script.actors.map((a) => a.id);
     this.plan = compile(script, this.nav, heights, { camera, labels: new Map(objects.map((o) => [o.id, o.label ?? o.kind])), surfaceAt: (x, z, maxY) => this.surfaceAt(x, z, maxY) });
     for (const p of script.props ?? []) if (!this.nav.footprints.has(p.id)) this.group.add(makeProp(p));
+    // the shot list: the script's, else coverage worked out from the action (an old script with only a camera
+    // move keeps its single shot)
+    const oldMove = !script.shots?.length && script.camera && script.camera.move !== 'static';
+    this.shots = oldMove ? [] : resolveShots(script, this.plan);
     script.actors.forEach((a, i) => {
+      if (a.kind === 'vehicle') {
+        const car = makeVehicle(a.size ?? CAR, TINTS[i % TINTS.length]);
+        car.name = `actor:${a.id}`;
+        car.userData = { actor: a.id, name: a.name || a.id, vehicle: true };
+        this.group.add(car);
+        this.cars.set(a.id, car);
+        return;
+      }
       const m = makeMannequin(a.height ?? 1.72, TINTS[i % TINTS.length]);
       m.root.name = `actor:${a.id}`;
       m.root.userData = { actor: a.id, name: a.name || a.id };
@@ -86,6 +108,12 @@ export class Stage {
     this.time = t;
     const plan = this.plan;
     if (!plan) return;
+    for (const [id, car] of this.cars) {
+      const f = evaluate(plan, id, t);
+      car.position.set(f.x, this.groundAt(f.x, f.z, 0), f.z);
+      car.rotation.set(0, f.yaw, 0);
+      car.updateMatrixWorld(true);
+    }
     for (const [id, m] of this.actors) {
       const f = evaluate(plan, id, t);
       // walking: follow the ground's own height (a kerb, a step, a raised stage measured from a photo)
@@ -131,7 +159,73 @@ export class Stage {
   }
 
   get cameraMove() {
-    return this.shot.move;
+    return this.shots.length ? 'shots' : this.shot.move;
+  }
+
+  /** Which shot of the shot list is on screen at time t. */
+  shotAt(t: number) {
+    return this.shots.length ? shotIndexAt(this.shots, t) : 0;
+  }
+
+  /** Where an actor (or the middle of the whole cast) is at time t, at floor level, smoothed over half a second. */
+  private castAt(id: string | null, t: number): THREE.Vector3 {
+    const plan = this.plan!;
+    const ids = id && plan.tracks.has(id) ? [id] : [...plan.tracks.keys()];
+    const p = new THREE.Vector3();
+    let n = 0;
+    for (const dt of [-0.24, -0.12, 0, 0.12, 0.24]) {
+      const tt = Math.max(0, Math.min(plan.duration, t + dt));
+      for (const a of ids) {
+        const f = evaluate(plan, a, tt);
+        p.add(new THREE.Vector3(f.x, f.grounded ? this.groundAt(f.x, f.z, f.y) : f.y, f.z));
+        n++;
+      }
+    }
+    return n ? p.divideScalar(n) : p;
+  }
+
+  private shotCamera(base: CameraPose, aspect: number): ShotCamera {
+    const key = `${base.position.toArray().map((v) => v.toFixed(2))}|${base.target.toArray().map((v) => v.toFixed(2))}|${aspect.toFixed(3)}`;
+    if (this.shotCam?.key === key) return this.shotCam.cam;
+    const plan = this.plan!;
+    const solid: THREE.Object3D[] = [];
+    this.scene?.traverse((o) => {
+      if (!(o as THREE.Mesh).isMesh || isUnder(o, this.group)) return;
+      for (let p: THREE.Object3D | null = o; p; p = p.parent) {
+        // walls and ceilings are cut away when the camera is outside them; floors and ground are underfoot
+        // (and what hangs on walls goes with them)
+        if (['wall', 'ceiling', 'floor', 'terrain', 'water', 'path', 'window', 'door', 'picture', 'painting', 'mirror',
+          'curtain', 'blind', 'sky'].includes(p.userData?.kind)) return;
+      }
+      solid.push(o);
+    });
+    const ray = new THREE.Raycaster();
+    const actorsById = new Map(this.script?.actors.map((a) => [a.id, a]) ?? []);
+    const cam = new ShotCamera(this.shots, {
+      plan,
+      aspect,
+      base,
+      where: (id, t) => this.castAt(id, t),
+      facing: (id, t) => evaluate(plan, id, t).yaw,
+      sizeOf: (id) => {
+        const ids = id ? [id] : [...plan.tracks.keys()];
+        const people = ids.filter((x) => !plan.vehicles.has(x));
+        if (people.length) return { h: Math.max(...people.map((x) => plan.heights.get(x) ?? 1.72)), len: 0.5, vehicle: false };
+        const sz = ids.map((x) => actorsById.get(x)?.size ?? CAR);
+        return { h: Math.max(...sz.map((q) => q[1])), len: Math.max(...sz.map((q) => q[2])), vehicle: true };
+      },
+      clear: (from, to) => {
+        const d = to.clone().sub(from);
+        const len = d.length();
+        if (len < 1e-3 || !solid.length) return Infinity;
+        ray.set(from, d.normalize());
+        ray.far = len;
+        const hit = ray.intersectObjects(solid, false).find((h) => (h.object as THREE.Mesh).visible !== false);
+        return hit ? hit.distance : Infinity;
+      },
+    });
+    this.shotCam = { key, cam };
+    return cam;
   }
 
   /** Where the subject (one actor, or the middle of all of them) is at time t: chest height. */
@@ -154,7 +248,11 @@ export class Stage {
   }
 
   /** The camera at time t for the script's camera move, starting from the scene camera `base`. */
-  cameraAt(t: number, base: CameraPose): CameraPose {
+  cameraAt(t: number, base: CameraPose, aspect = 16 / 9): CameraPose {
+    if (this.plan && this.shots.length) {
+      const c = this.shotCamera(base, aspect).at(t);
+      return { position: c.position, target: c.target, fov: c.fov };
+    }
     if (!this.plan || this.shot.move === 'static') return base;
     const D = Math.max(0.1, this.duration);
     const k = Math.max(0, Math.min(1, t / D));
@@ -268,6 +366,7 @@ export class Stage {
     for (let t = 0; t <= this.plan.duration; t += 0.25) {
       this.setTime(t);
       for (const m of this.actors.values()) box.expandByObject(m.root);
+      for (const c of this.cars.values()) box.expandByObject(c);
     }
     this.setTime(t0);
     return box;
@@ -323,7 +422,40 @@ export class Stage {
       }
     });
     this.actors.clear();
+    this.cars.clear();
   }
+}
+
+/** A vehicle of the cast: a grey body, a cabin and four wheels, its front towards +z (the way it drives). Size is
+ * width, height, length. Long ones (buses, trucks) get a full-height box; two-wheelers a thin one. */
+function makeVehicle(size: [number, number, number], tint: string): THREE.Group {
+  const [w, h, l] = size;
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: tint, roughness: 0.6 });
+  const dark = new THREE.MeshStandardMaterial({ color: '#3a3a3a', roughness: 0.9 });
+  const wheelR = Math.min(0.55, Math.max(0.12, h * 0.22));
+  const add = (geo: THREE.BufferGeometry, m: THREE.Material, x: number, y: number, z: number) => {
+    const mesh = new THREE.Mesh(geo, m);
+    mesh.position.set(x, y, z);
+    mesh.castShadow = true;
+    g.add(mesh);
+    return mesh;
+  };
+  if (w < 1.0) {
+    // bike / motorbike: a thin body between two wheels
+    add(new THREE.BoxGeometry(w * 0.4, h * 0.45, l * 0.7), mat, 0, wheelR + h * 0.2, 0);
+    for (const z of [-l * 0.36, l * 0.36]) add(new THREE.CylinderGeometry(wheelR, wheelR, 0.1, 18).rotateZ(Math.PI / 2), dark, 0, wheelR, z);
+    return g;
+  }
+  const tall = l > 6.5 || h > 2.3; // bus, truck, van: one box
+  const bodyH = tall ? h - wheelR * 0.6 : h * 0.5;
+  add(new THREE.BoxGeometry(w, bodyH, l), mat, 0, wheelR * 0.6 + bodyH / 2, 0);
+  if (!tall) add(new THREE.BoxGeometry(w * 0.9, h - wheelR * 0.6 - bodyH, l * 0.5), mat, 0, wheelR * 0.6 + bodyH + (h - wheelR * 0.6 - bodyH) / 2, -l * 0.05);
+  const axles = l > 8 ? [-l * 0.32, l * 0.3] : [-l * 0.33, l * 0.33];
+  for (const z of axles) for (const x of [-w / 2 + 0.05, w / 2 - 0.05]) {
+    add(new THREE.CylinderGeometry(wheelR, wheelR, 0.25, 20).rotateZ(Math.PI / 2), dark, x, wheelR, z);
+  }
+  return g;
 }
 
 

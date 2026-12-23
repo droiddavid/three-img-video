@@ -16,10 +16,9 @@ from app.core.config import settings
 from app.core.files import media_url, new_name
 from app.models.director import GUIDE_COLOURS, Script, missing_actions, script_schema
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
-from app.services import auto_refs
+from app.services import auto_refs, shot_list
 from app.services.comfyui_workflows import (
     TXT2IMG_NEGATIVE,
-    h3_control_length,
     h3_control_video_workflow,
     photoreal_workflow,
     txt2img_workflow,
@@ -37,13 +36,14 @@ STILLS = ("set", "setdepth")  # one frame of the set with the actors hidden: the
 
 
 class PlanRequest(BaseModel):
-    instructions: str = Field(min_length=1, max_length=4000)
+    instructions: str = Field(min_length=1, max_length=12000)
     objects: list[dict] = Field(default_factory=list)  # id, label/kind, position, size (from the current scene)
     floor: dict = Field(default_factory=dict)  # {"min": [x, z], "max": [x, z]}
     camera: dict = Field(default_factory=dict)
     current: Script | None = None
     model: str | None = None
-    max_seconds: float = Field(15, ge=3, le=120)
+    max_seconds: float = Field(30, ge=3, le=120)
+    focus: dict | None = None  # a typed correction made while paused: {"time": seconds, "shot": index}
     job_id: str = ""
 
 
@@ -58,7 +58,8 @@ async def plan(req: PlanRequest):
 
     async def work() -> dict:
         msgs = director_messages(req.instructions, objects, req.floor, req.camera,
-                                 req.current.model_dump() if req.current else None, req.max_seconds)
+                                 req.current.model_dump() if req.current else None, req.max_seconds,
+                                 req.focus)
         last = ""
         asked_missing = False
         best: Script | None = None
@@ -170,7 +171,7 @@ async def finish_recording(rec_id: str):
     except FFmpegError as e:
         raise HTTPException(500, str(e)) from e
     meta["videos"] = out
-    meta["frames"] = len(list((d / "frames" / "beauty").glob("*.jpg")))
+    meta["frames"] = max(len(list((d / "frames" / k).glob("*.jpg"))) for k in KINDS)
     (d / "meta.json").write_text(json.dumps(meta))
     return {"id": rec_id, "videos": out, "frames": meta["frames"], "fps": meta.get("fps")}
 
@@ -178,7 +179,7 @@ async def finish_recording(rec_id: str):
 # --------------------------------------------------------------------------------------------- final video
 
 def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | None = None,
-                 looks: dict[str, str] | None = None) -> str:
+                 looks: dict[str, str] | None = None, shot_list: str = "", blockout: bool = False) -> str:
     """The video prompt in sections, as the guide workflow wants it: who is who in the guide (and which reference
     picture shows them), follow its motion, camera and timing but not its look, then the scene.
     pictures[i] = {"for": actor id | object/prop id | "setting", "label": ...} is <Picture i+1>.
@@ -195,15 +196,21 @@ def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | 
 
     who = []
     for i, a in enumerate(actors):
-        desc = (a.get("description") or "a person").strip().rstrip(".")
+        vehicle = a.get("kind") == "vehicle"
+        desc = (a.get("description") or ("a vehicle" if vehicle else "a person")).strip().rstrip(".")
         name = a.get("name") or a.get("id") or f"person {i + 1}"
         seen = tags(str(a.get("id")))
         look = looks.get(str(a.get("id")), "").strip().rstrip(".")
-        looks_txt = (f" {seen} is {name}'s character sheet" + (f": {look}" if look else "")
-                     + f". {name} must have exactly the face, skin tone, hair, body and clothes of {seen}"
-                     if seen else f" {desc}")
+        if vehicle:
+            looks_txt = (f" {seen} shows {name}" + (f": {look}" if look else "") + f". {name[:1].upper() + name[1:]} must look exactly like {seen}"
+                         if seen else f" {desc}")
+        else:
+            looks_txt = (f" {seen} is {name}'s character sheet" + (f": {look}" if look else "")
+                         + f". {name[:1].upper() + name[1:]} must have exactly the face, skin tone, hair, body and clothes of {seen}"
+                         if seen else f" {desc}")
+        shape = "shape" if vehicle else "figure"
         if control == "grey":
-            who.append(f"The {GUIDE_COLOURS[i % len(GUIDE_COLOURS)]} figure in the guide video is {name}.{looks_txt}.")
+            who.append(f"The {GUIDE_COLOURS[i % len(GUIDE_COLOURS)]} {shape} in the guide video is {name}.{looks_txt}.")
         else:
             who.append(f"{name}:{looks_txt}.")
     actor_ids = {str(a.get("id")) for a in actors}
@@ -218,14 +225,16 @@ def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | 
                           "(the people come only from the character sheets).")
         else:
             things.append(f"{t} shows the {str(label).replace('_', ' ')}: it must look exactly like that.")
-    n = len(actors)
+    n = sum(1 for a in actors if a.get("kind") != "vehicle")
     look = {"grey": "flat grey boxes and coloured mannequins", "depth": "depth map", "pose": "stick-figure pose"}[control]
+    follow = ("<Video 1> is the grey blockout of this clip: it sets every camera position, lens, cut, path, pose and "
+              "the timing. Copy it exactly, but not its flat grey look." if blockout else
+              f"Follow the guide video exactly: the same paths, poses, timing and camera, but not its {look} look.")
     parts = [
         " ".join(who),
         " ".join(things),
-        f"Follow the guide video exactly: the same people's paths, poses, timing and the camera move, but not its "
-        f"{look} look. Exactly {n} {'person' if n == 1 else 'people'} in the whole video, nobody else."
-        if n else "Follow the guide video exactly: the same layout, timing and camera move.",
+        follow + (f" Exactly {n} {'person' if n == 1 else 'people'} in the whole video, nobody else." if n else ""),
+        ("Shot list:\n" + shot_list) if shot_list else "",
         scene or "Realistic people acting in the scene.",
         "Photorealistic live-action film footage, real people with natural skin and real clothing, real materials, "
         "natural light. Not 3D, not CGI, not a render, no mannequins, no plain coloured surfaces.",
@@ -341,6 +350,14 @@ async def _match_text_to_pictures(script: dict, pictures: list[tuple[bytes, dict
     return {k: v for k, v in looks.items() if v}, scene
 
 
+async def _padded(src, dst):
+    """A copy of a guide video with its last frame held a little longer, so the last clip never runs out of frames."""
+    try:
+        await FFmpegService().pad_end(src, dst)
+    except FFmpegError:
+        dst.write_bytes(src.read_bytes())
+
+
 async def _h3_files(svc: ComfyUIService) -> dict:
     from app.api.routes.comfyui import _h3_models, _pick
 
@@ -372,6 +389,7 @@ async def make_video(
     fast: bool = Form(False),
     quality: str = Form("better"),
     auto_refs: bool = Form(True),
+    blockout_ref: bool = Form(True),  # kept for old clients; the blockout is always sent (hard requirement)
     steps: int = Form(0),
     seed: int = Form(-1),
     job_id: str = Form(""),
@@ -433,33 +451,82 @@ async def make_video(
             ref.write_bytes(data)
             ref_names.append(await svc.upload_image(ref))
         guide_copy = d / f"{recording_id}_{control}.mp4"
-        guide_copy.write_bytes(guide.read_bytes())
+        await _padded(guide, guide_copy)
         guide_name = await svc.upload_image(guide_copy)
+        # the grey blockout always goes to H3 as <Video 1> (a hard requirement: never left out silently)
+        if not (d / "grey.mp4").is_file():
+            raise ComfyUIError("This recording has no grey blockout video. Film the blockout again, then make the movie.")
+        if control == "grey":
+            blockout_name = guide_name
+        else:
+            grey_copy = d / f"{recording_id}_grey.mp4"
+            await _padded(d / "grey.mp4", grey_copy)
+            blockout_name = await svc.upload_image(grey_copy)
         w, h = int(meta.get("width") or 864), int(meta.get("height") or 480)
-        frames = h3_control_length(int(meta.get("frames") or 124))
-        text = guide_prompt(scene_text, meta.get("script") or {}, control, [r for _, r in pictures], looks)
-        wf = h3_control_video_workflow(
-            reference_names=ref_names, control_video_name=guide_name, prompt=text, width=w, height=h, length=frames,
-            unet=m["unet"], clip=m["clip"], video_vae=m["video_vae"], audio_vae=m.get("audio_vae"),
-            turbo_lora=m.get("turbo_lora"), controlnet_patch=m["controlnet_patch"], strength=strength,
-            end_percent=max(0.2, min(1.0, end_percent)),
-            steps=n_steps, seed=None if seed < 0 else seed, fps=float(meta.get("fps") or 24))
-        pid = await svc.queue_prompt(wf)
-        jobs.set_progress(job, started, phase="working", pct=10,
-                          step=f"MiniMax H3 is painting the video: {n_steps} steps, about 2-3 min each on an 8 GB card",
-                          detail=f"{frames} frames at {w}x{h}")
+        fps = float(meta.get("fps") or 24)
+        total = int(meta.get("frames") or 124)
+        shots = shot_list.resolved(script, total / fps)
+        clips = shot_list.segments(shots, fps, total)
+        names = shot_list.names_of(script)
+        texts, parts = [], []
+        lighter: list[str] = []  # what had to be made lighter for the GPU, said plainly in the result
+        # out of GPU memory: try again lighter, always keeping the blockout as <Video 1>
+        tries = [(1.0, True, ""), (0.5, True, "the blockout was sent at half size"),
+                 (0.5, False, "the blockout was sent at half size and without the extra ControlNet guide")]
+        for ci, seg in enumerate(clips):
+            n = seg["f1"] - seg["f0"]
+            length = shot_list.h3_length(n)
+            text = guide_prompt(scene_text, script, control, [r for _, r in pictures], looks,
+                                shot_list.segment_prompt(seg, shots, names, fps), blockout=True)
+            texts.append(text)
+            base_pct = 10 + 88 * ci / len(clips)
+            clip_txt = f"clip {ci + 1} of {len(clips)}, " if len(clips) > 1 else ""
+            for attempt, (scale, control_on, note) in enumerate(tries):
+                wf = h3_control_video_workflow(
+                    reference_names=ref_names, control_video_name=guide_name, prompt=text, width=w, height=h,
+                    length=length, unet=m["unet"], clip=m["clip"], video_vae=m["video_vae"], audio_vae=m.get("audio_vae"),
+                    turbo_lora=m.get("turbo_lora"), controlnet_patch=m["controlnet_patch"], strength=strength,
+                    end_percent=max(0.2, min(1.0, end_percent)), steps=n_steps, seed=None if seed < 0 else seed,
+                    fps=fps, skip_frames=seg["f0"], blockout_video_name=blockout_name, blockout_scale=scale,
+                    use_control=control_on, prefix=f"three_img_video/director_{recording_id}_{ci:02d}")
+                pid = await svc.queue_prompt(wf)
+                jobs.set_progress(job, started, phase="working", pct=round(base_pct),
+                                  step=f"MiniMax H3 is painting {clip_txt}{n_steps} steps, about 2-3 min each on an 8 GB card",
+                                  detail=f"{n / fps:.1f} s, {length} frames at {w}x{h}" + (f" ({note})" if note else ""))
+                try:
+                    hist = await svc.wait_for(pid, timeout_s=settings.comfyui_video_timeout_s)
+                    if note:
+                        lighter.append(f"Clip {ci + 1}: {note}, because the graphics card ran out of memory.")
+                    break
+                except asyncio.CancelledError:
+                    await svc.interrupt()  # don't leave the GPU busy with a job nobody is waiting for
+                    raise
+                except ComfyUIError as e:
+                    oom = re.search(r"out of memory|OutOfMemory|allocat", str(e), re.I)
+                    if oom and attempt + 1 < len(tries):
+                        continue
+                    await svc.interrupt()
+                    if oom:
+                        raise ComfyUIError(
+                            f"Clip {ci + 1} could not be made with the blockout as its reference video: the graphics card "
+                            "ran out of memory even at half size. Nothing was skipped. Try Quick test, a shorter film, or "
+                            "close other programs that use the graphics card, then make the movie again.") from e
+                    raise
+            files = [f for f in await svc.download_outputs(hist, d) if f.suffix.lower() in (".mp4", ".webm", ".mov")]
+            if not files:
+                raise ComfyUIError(f"ComfyUI finished clip {ci + 1} but gave no video.")
+            part = d / f"clip_{ci:02d}{files[0].suffix.lower()}"
+            files[0].replace(part)
+            parts.append((part, n))
+        out = settings.videos_dir / new_name("director", ".mp4")
+        jobs.set_progress(job, started, phase="working", pct=99, step="joining the clips (ffmpeg)")
         try:
-            hist = await svc.wait_for(pid, timeout_s=settings.comfyui_video_timeout_s)
-        except (asyncio.CancelledError, ComfyUIError):
-            await svc.interrupt()  # don't leave the GPU busy with a job nobody is waiting for
-            raise
-        files = [f for f in await svc.download_outputs(hist, d) if f.suffix.lower() in (".mp4", ".webm", ".mov")]
-        if not files:
-            raise ComfyUIError("ComfyUI finished but gave no video.")
-        out = settings.videos_dir / new_name("director", files[0].suffix.lower())
-        files[0].replace(out)
-        return {"url": media_url(out), "frames": frames, "width": w, "height": h, "control": control, "prompt": text,
-                "auto_pictures": made}
+            await FFmpegService().join_clips(parts, out, fps=fps)
+        except FFmpegError as e:
+            raise ComfyUIError(f"Joining the clips failed: {e}") from e
+        return {"url": media_url(out), "frames": total, "width": w, "height": h, "control": control,
+                "prompt": "\n\n---\n\n".join(texts), "clips": len(clips), "blockout_reference": True, "lighter": lighter,
+                "shot_list": shot_list.shot_list_lines(script, total / fps), "auto_pictures": made}
 
     try:
         res = await jobs.run_job(job, work())

@@ -39,3 +39,43 @@ class FFmpegService:
             str(out_file),
         ])
         return out_file
+
+    async def join_clips(self, parts: list[tuple[Path, int]], out_file: Path, fps: float = 24.0) -> Path:
+        """Clips -> one MP4: each clip cut to its first n frames (MiniMax H3 makes a few extra), then joined end to
+        end. Sound is kept when every clip has it."""
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        args: list[str] = []
+        for p, _ in parts:
+            args += ["-i", str(p)]
+        audio = all([await asyncio.to_thread(self._has_audio, p) for p, _ in parts])
+        chains, labels = [], []
+        for i, (_, n) in enumerate(parts):
+            secs = n / fps
+            chains.append(f"[{i}:v]trim=end_frame={n},setpts=PTS-STARTPTS,fps={fps:g},"
+                          f"scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[v{i}]")
+            labels.append(f"[v{i}]")
+            if audio:
+                chains.append(f"[{i}:a]atrim=end={secs:.4f},asetpts=PTS-STARTPTS,aresample=48000[a{i}]")
+                labels.append(f"[a{i}]")
+        chains.append("".join(labels) + f"concat=n={len(parts)}:v=1:a={1 if audio else 0}[v]" + ("[a]" if audio else ""))
+        args += ["-filter_complex", ";".join(chains), "-map", "[v]"]
+        if audio:
+            args += ["-map", "[a]", "-c:a", "aac"]
+        args += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_file)]
+        await self.run(args)
+        return out_file
+
+    def _has_audio(self, path: Path) -> bool:
+        probe = shutil.which("ffprobe") or str(Path(self.ffmpeg_path).with_name("ffprobe"))
+        try:
+            r = subprocess.run([probe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                                "-of", "csv=p=0", str(path)], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return bool(r.stdout.strip())
+
+    async def pad_end(self, src: Path, out_file: Path, frames: int = 20) -> Path:
+        """The video with its last frame held for `frames` more frames (H3 clips can run a few frames past the end)."""
+        await self.run(["-i", str(src), "-vf", f"tpad=stop_mode=clone:stop={int(frames)}", "-an",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", str(out_file)])
+        return out_file

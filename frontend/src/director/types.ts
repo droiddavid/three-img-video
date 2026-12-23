@@ -3,12 +3,16 @@
 export type ActionType =
   | 'walk_to' | 'run_to' | 'turn_to' | 'look_at' | 'wait' | 'sit' | 'stand_up' | 'pick_up' | 'put_down' | 'give'
   | 'reach' | 'point' | 'wave' | 'talk' | 'nod' | 'shake_head' | 'handshake' | 'hug' | 'clap' | 'bow'
-  | 'climb_onto' | 'vault_over' | 'jump_down' | 'jump' | 'crouch';
+  | 'climb_onto' | 'vault_over' | 'jump_down' | 'jump' | 'crouch' | 'drive_to';
 
 export interface Actor {
   id: string;
   name?: string;
   description?: string;
+  /** A person (mannequin) or a vehicle (grey box car / bus / bike...). */
+  kind?: 'person' | 'vehicle';
+  /** Vehicles: width, height, length in metres. */
+  size?: [number, number, number] | null;
   height?: number;
   /** Floor point [x, z]. */
   start?: [number, number];
@@ -42,6 +46,7 @@ export interface Action {
   start?: number | null;
   duration?: number | null;
   say?: string | null;
+  speed?: 'slow' | 'normal' | 'fast' | null;
 }
 
 export type CameraMove = 'static' | 'orbit' | 'dolly_in' | 'dolly_out' | 'dolly_zoom' | 'crane_up' | 'crane_down'
@@ -55,12 +60,33 @@ export interface Shot {
   amount?: number | null;
 }
 
+export type ShotSize = 'extreme_wide' | 'wide' | 'full' | 'medium' | 'close_up' | 'extreme_close_up';
+export type ShotAngle = 'eye' | 'high' | 'low' | 'overhead' | 'ground';
+export type ShotMove = 'static' | 'pan' | 'track' | 'follow' | 'dolly_in' | 'dolly_out' | 'crane_up' | 'crane_down' | 'orbit' | 'handheld';
+export type ShotSide = 'front' | 'left' | 'right' | 'behind' | 'audience';
+
+/** One shot of the shot list: from start until the next shot's start (a cut). */
+export interface ShotSpec {
+  start: number;
+  end?: number | null;
+  size: ShotSize;
+  angle: ShotAngle;
+  /** mm (35 mm full-frame equivalent); null = the usual lens for the size */
+  lens?: number | null;
+  move: ShotMove;
+  subject?: string | null;
+  side?: ShotSide;
+  /** what happens, in plain words */
+  beat?: string;
+}
+
 export interface Script {
   title: string;
   actors: Actor[];
   actions: Action[];
   props?: Prop[];
   camera?: Shot;
+  shots?: ShotSpec[];
   video_prompt?: string;
   notes?: string[];
 }

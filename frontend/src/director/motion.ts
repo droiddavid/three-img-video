@@ -9,6 +9,10 @@ import type { Footprint, NavGrid } from './nav';
 
 const WALK = 1.25; // m/s
 const RUN = 3.0;
+const DRIVE = 9.0; // a car in town, about 32 km/h
+const PACE = { slow: 0.6, normal: 1, fast: 1.5 } as const;
+/** Size of a vehicle when the script gives none: an ordinary car. */
+export const CAR: [number, number, number] = [1.85, 1.5, 4.5];
 const DEFAULT_DUR: Partial<Record<ActionType, number>> = {
   turn_to: 0.9, look_at: 1.0, wait: 1.0, sit: 1.5, stand_up: 1.2, pick_up: 1.8, put_down: 1.6, give: 2.0,
   reach: 1.4, point: 1.6, wave: 2.2, talk: 2.5, nod: 1.2, shake_head: 1.2, handshake: 2.4, hug: 2.8, clap: 2.0, bow: 1.8,
@@ -32,6 +36,8 @@ export interface Seg {
   t0: number;
   t1: number;
   type: ActionType | 'idle' | 'respond';
+  /** drive_to: share of the time spent speeding up / slowing down at each end */
+  ramp?: number;
   from: [number, number];
   to: [number, number];
   path?: { pts: [number, number][]; cum: number[]; len: number };
@@ -61,6 +67,8 @@ export interface HoldEvent {
 
 export interface Plan {
   duration: number;
+  /** The cast members that are vehicles (no body, no pose). */
+  vehicles: Set<string>;
   tracks: Map<string, Seg[]>;
   heights: Map<string, number>;
   holds: HoldEvent[];
@@ -234,9 +242,19 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
   };
 
   // starting places
+  const vehicles = new Set(script.actors.filter((a) => a.kind === 'vehicle').map((a) => a.id));
   script.actors.forEach((a, i) => {
-    const h = a.height ?? 1.72;
+    const h = a.kind === 'vehicle' ? (a.size ?? CAR)[1] : a.height ?? 1.72;
     heights.set(a.id, h);
+    if (a.kind === 'vehicle') {
+      // vehicles stand where the script puts them (roads aren't on the walk map), facing their way
+      let vp: [number, number] = a.start ? [a.start[0], a.start[1]] : [i * 3, 0];
+      if (a.enters_from) vp = edgeSpot(a.enters_from, i);
+      else if (a.start_near && fp(a.start_near)) vp = [fp(a.start_near)!.cx, fp(a.start_near)!.cz];
+      states.set(a.id, { pos: vp, yaw: Math.PI - ((a.facing ?? 0) * Math.PI) / 180, t: 0, sit: -1, holding: null, seat: null, y: 0 });
+      tracks.set(a.id, []);
+      return;
+    }
     let p: [number, number] = a.start ? [a.start[0], a.start[1]] : [i * 0.8, 0];
     let yaw = Math.PI - ((a.facing ?? 0) * Math.PI) / 180; // facing in degrees, 0 = towards -z
     const st: State = { pos: p, yaw, t: 0, sit: -1, holding: null, seat: null, y: 0 };
@@ -371,7 +389,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
       if (faceTo) turn(actor, s, faceTo);
       return;
     }
-    const dur = p.len / (run ? RUN : WALK) + 0.35;
+    const dur = p.len / ((run ? RUN : WALK) * pace) + 0.35;
     const seg = base(s, s.t, dur, run ? 'run_to' : 'walk_to');
     seg.path = p;
     seg.to = pts[pts.length - 1];
@@ -485,9 +503,44 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     walk(actor, s, goal, p);
   };
 
+  /** A vehicle drives straight to the goal, speeding up and slowing down at the ends. */
+  const drive = (actor: string, s: State, goal: [number, number]) => {
+    const len = Math.hypot(goal[0] - s.pos[0], goal[1] - s.pos[1]);
+    if (len < 0.1) return;
+    const v = DRIVE * pace;
+    const ramp = Math.min(2.0, v / 3); // seconds to reach speed (about 3 m/s²)
+    const dur = len / v + ramp;
+    const seg = base(s, s.t, dur, 'drive_to');
+    seg.path = polyline([s.pos, goal]);
+    seg.to = goal;
+    seg.yaw1 = yawTo(s.pos, goal, s.yaw);
+    seg.ramp = ramp / dur;
+    push(actor, seg);
+  };
+
+  let pace = 1;
   for (const a of script.actions) {
     const s = states.get(a.actor);
     if (!s) continue;
+    pace = PACE[a.speed ?? 'normal'] ?? 1;
+    if (vehicles.has(a.actor)) {
+      if (a.start != null && a.start > s.t) push(a.actor, base(s, s.t, a.start - s.t, 'idle'));
+      const p = where(a.target ?? null, a.at ?? null);
+      if (['walk_to', 'run_to', 'drive_to'].includes(a.type)) {
+        if (!p) warnings.push(`${a.actor}: drive needs a target`);
+        else {
+          if (a.type === 'run_to' && !a.speed) pace = PACE.fast;
+          // stop beside a person or an object, not inside it
+          const f = a.target && !states.has(a.target) ? fp(a.target) : undefined;
+          const stopShort = a.target ? (f ? Math.max(f.hx, f.hz) + 1.5 : 3.0) : 0;
+          const d = Math.hypot(p[0] - s.pos[0], p[1] - s.pos[1]) || 1;
+          const k = Math.max(0, d - stopShort) / d;
+          drive(a.actor, s, [s.pos[0] + (p[0] - s.pos[0]) * k, s.pos[1] + (p[1] - s.pos[1]) * k]);
+        }
+      } else if (a.type === 'turn_to' && p) turn(a.actor, s, p, a.duration ?? 1.5);
+      else push(a.actor, base(s, s.t, Math.max(0.5, a.duration ?? 1.5), 'idle'));
+      continue;
+    }
     if (a.start != null && a.start > s.t) {
       push(a.actor, base(s, s.t, a.start - s.t, 'idle'));
     }
@@ -495,6 +548,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     const at = a.at ?? null;
     if (target && !states.has(target) && !fp(target)) warnings.push(`${a.actor}: '${target}' not on stage`);
     switch (a.type) {
+      case 'drive_to':
       case 'walk_to':
       case 'run_to': {
         const p = where(target, at);
@@ -647,7 +701,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     else if (segs[0].t0 > 0) segs.unshift({ ...segs[0], t0: 0, t1: segs[0].t0, type: 'idle', to: segs[0].from, yaw1: segs[0].yaw0, sit1: segs[0].sit0, path: undefined });
   }
   holds.sort((x, y) => x.t - y.t);
-  return { duration: Math.max(1, duration + 0.5), tracks, heights, holds, captions, warnings };
+  return { duration: Math.max(1, duration + 0.5), vehicles, tracks, heights, holds, captions, warnings };
 }
 
 // ------------------------------------------------------------------------------------------- evaluation
@@ -756,7 +810,29 @@ export function evaluate(plan: Plan, actor: string, t: number): ActorFrame {
   let look: THREE.Vector3 | null = null;
   const sitting = (s: number) => (s >= 0 ? sitPose(1, s, h) : zero());
 
-  if (!after && (seg.type === 'walk_to' || seg.type === 'run_to') && seg.path) {
+  if (plan.vehicles.has(actor)) {
+    // a vehicle: only where it is and which way it points
+    if (!after && seg.type === 'drive_to' && seg.path) {
+      const r = Math.max(0.01, Math.min(0.45, seg.ramp ?? 0.2));
+      // trapezoid speed: s(k) for accelerate over r, cruise, decelerate over r
+      const vmax = 1 / (1 - r);
+      const sk = k < r ? (vmax * k * k) / (2 * r) : k > 1 - r ? 1 - (vmax * (1 - k) * (1 - k)) / (2 * r) : vmax * (k - r / 2);
+      const p = along(seg.path, sk * seg.path.len);
+      x = p.x;
+      z = p.z;
+      yaw = seg.yaw0 + angDiff(seg.yaw0, p.yaw) * smooth(Math.min(1, k / Math.max(0.05, r)));
+    } else if (!after && seg.type === 'turn_to') {
+      yaw = seg.yaw0 + angDiff(seg.yaw0, seg.yaw1) * smooth(k);
+      x = seg.from[0];
+      z = seg.from[1];
+    } else if (!after) {
+      x = seg.from[0];
+      z = seg.from[1];
+      yaw = seg.yaw0;
+    }
+    return { x, y: 0, z, yaw, pose: zero(), handR: null, handL: null, handW: 0, look: null, grounded: true };
+  }
+  if (!after && (seg.type === 'walk_to' || seg.type === 'run_to' || seg.type === 'drive_to') && seg.path) {
     const walkTime = seg.t1 - seg.t0 - 0.35;
     const tt = t - seg.t0;
     const s = Math.min(seg.path.len, (tt / walkTime) * seg.path.len);
@@ -971,6 +1047,7 @@ export const ACTIONS: { type: ActionType; target: 'object' | 'actor' | 'any' | '
   { type: 'jump_down', target: 'any', label: 'jump down' }, { type: 'jump', target: 'any', label: 'jump' },
   { type: 'crouch', target: 'none', label: 'crouch / hide' },
   { type: 'walk_to', target: 'any', label: 'walk to' }, { type: 'run_to', target: 'any', label: 'run to' },
+  { type: 'drive_to', target: 'any', label: 'drive to (vehicles)' },
   { type: 'turn_to', target: 'any', label: 'turn to' }, { type: 'look_at', target: 'any', label: 'look at' },
   { type: 'wait', target: 'none', label: 'wait' }, { type: 'sit', target: 'object', label: 'sit (on)' },
   { type: 'stand_up', target: 'none', label: 'stand up' }, { type: 'pick_up', target: 'object', label: 'pick up' },

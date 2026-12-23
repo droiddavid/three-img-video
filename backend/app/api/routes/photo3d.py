@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import re
 import shutil
 import time
 
@@ -53,6 +54,11 @@ def _ev(e: dict) -> dict:
     return {"phase": "working", "step": e.get("step", ""), "detail": e.get("detail", ""), "pct": e.get("pct")}
 
 
+PEOPLE = re.compile(r"\b(person|people|man|men|woman|women|child|children|kid|kids|boy|girl|baby|pedestrians?|"
+                    r"runners?|jogger|crowd|human|figure|player|worker|shopper|cyclist|rider|driver|passenger|"
+                    r"tourists?|couple|family|lady|gentleman|guy)\b", re.I)
+
+
 @router.post("")
 async def photo_to_3d(
     image: UploadFile = File(...),
@@ -61,9 +67,12 @@ async def photo_to_3d(
     labels: str = Form(""),
     full3d: bool = Form(False),
     full3d_max: int = Form(6),
+    keep_people: bool = Form(False),
     job_id: str = Form(""),
 ):
-    """Photo -> 3D scene measured from the photo itself (see app/services/photo3d_service.py)."""
+    """Photo -> 3D scene measured from the photo itself (see app/services/photo3d_service.py).
+    People in the photo are left out of the stage unless keep_people: the film's people are its cast, acted by the
+    mannequins, and a frozen photo cut-out of a passer-by would turn into an extra person in the video."""
     data = await image.read()
     if not data:
         raise HTTPException(400, "No image")
@@ -92,6 +101,12 @@ async def photo_to_3d(
                                                   on_progress=jobs.progress_hook(job, started, pct=3))
             except OllamaError as e:
                 notes.append(f"Could not name the objects ({e}); only the room was measured.")
+        if not keep_people:
+            people = [n for n in names if PEOPLE.search(n)]
+            if people:
+                names = [n for n in names if not PEOPLE.search(n)]
+                notes.append("Left the people in the photo out of the stage (" + ", ".join(people[:6])
+                             + "): the people in your film are its cast.")
         proxies: dict = {}
         if names:
             prog("looking up the real sizes of the objects (Ollama)", 4)

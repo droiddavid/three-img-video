@@ -74,7 +74,7 @@ def _record(frames=6):
         r = client.post(f"/api/director/recordings/{rid}/frames", data={"kind": kind, "first": "0"},
                         files=[("frames", ("0.jpg", _jpeg("#999999"), "image/jpeg"))])
         assert r.status_code == 200, r.text
-    for kind in ("beauty", "depth", "pose"):
+    for kind in ("beauty", "grey", "depth", "pose"):
         files = [("frames", (f"{i}.jpg", _jpeg(), "image/jpeg")) for i in range(frames)]
         r = client.post(f"/api/director/recordings/{rid}/frames", data={"kind": kind, "first": "0"}, files=files)
         assert r.status_code == 200, r.text
@@ -86,7 +86,7 @@ def test_recording_makes_one_video_per_pass():
     r = client.post(f"/api/director/recordings/{rid}/finish")
     assert r.status_code == 200, r.text
     out = r.json()
-    assert out["frames"] == 6 and set(out["videos"]) == {"beauty", "depth", "pose"}
+    assert out["frames"] == 6 and set(out["videos"]) == {"beauty", "grey", "depth", "pose"}
     assert client.post("/api/director/recordings/nope_nope/finish").status_code == 404
     bad = client.post(f"/api/director/recordings/{rid}/frames", data={"kind": "x", "first": "0"},
                       files=[("frames", ("0.jpg", _jpeg(), "image/jpeg"))])
@@ -110,6 +110,18 @@ def test_h3_length_and_workflow():
     assert wf[r2v["ref_images.ref_image_1"][0]]["inputs"]["image"] == "plant.png" and "ref_images.ref_image_2" not in r2v
     r2v = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
     assert wf[r2v["ref_images.ref_image_1"][0]]["inputs"]["image"] == "plant.png" and "ref_images.ref_image_2" not in r2v
+
+
+def _fake_join(monkeypatch, sent):
+    from app.services import ffmpeg_service
+
+    async def join(self, parts, out, fps=24.0):
+        sent.setdefault("joined", []).append([n for _, n in parts])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"joined")
+        return out
+
+    monkeypatch.setattr(ffmpeg_service.FFmpegService, "join_clips", join)
 
 
 def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
@@ -147,6 +159,7 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
 
     from app.api.routes import comfyui as comfy_route
     monkeypatch.setattr(comfy_route, "_h3_models", h3_models)
+    _fake_join(monkeypatch, sent)
     for name, fn in (("status", status), ("combo", combo), ("has_node", has_node), ("upload_image", upload),
                      ("queue_prompt", queue), ("wait_for", wait_for), ("download_outputs", download)):
         monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
@@ -181,6 +194,7 @@ def test_video_makes_missing_pictures_automatically(monkeypatch):
     rid = _record()
     client.post(f"/api/director/recordings/{rid}/finish")
     queued = []
+    sent = {}
 
     async def status(self):
         return {"online": True}
@@ -215,6 +229,7 @@ def test_video_makes_missing_pictures_automatically(monkeypatch):
 
     from app.api.routes import comfyui as comfy_route
     monkeypatch.setattr(comfy_route, "_h3_models", h3_models)
+    _fake_join(monkeypatch, sent)
     for name, fn in (("status", status), ("combo", combo), ("has_node", has_node), ("upload_image", upload),
                      ("queue_prompt", queue), ("wait_for", wait_for), ("download_outputs", download)):
         monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
@@ -336,3 +351,74 @@ def test_wait_for_notices_a_dropped_job_and_allows_long_jobs(monkeypatch):
 
 async def _no_sleep(*a, **k):
     return None
+
+
+def _h3_fakes(monkeypatch, fails: int, sent: dict):
+    """ComfyUI stand-in whose first `fails` video runs run out of GPU memory."""
+    async def status(self):
+        return {"online": True}
+
+    async def combo(self, node, field):
+        return ["minimax_h3_fun_controlnet.safetensors"]
+
+    async def has_node(self, name):
+        return True
+
+    async def h3_models(svc):
+        return {"available": True, "unet": "u", "clip": "c", "video_vae": "v", "audio_vae": None, "turbo_lora": "t"}
+
+    async def upload(self, path):
+        return path.name
+
+    async def queue(self, wf):
+        sent.setdefault("wfs", []).append(wf)
+        return str(len(sent["wfs"]))
+
+    async def wait_for(self, pid, **kw):
+        if int(pid) <= fails:
+            raise comfyui_service.ComfyUIError("torch.OutOfMemoryError: CUDA out of memory")
+        return {"pid": pid}
+
+    async def interrupt(self):
+        return None
+
+    async def download(self, hist, d):
+        p = d / f"out{hist['pid']}.mp4"
+        p.write_bytes(b"fake")
+        return [p]
+
+    async def unload(self, model=None):
+        return None
+
+    from app.api.routes import comfyui as comfy_route
+    monkeypatch.setattr(comfy_route, "_h3_models", h3_models)
+    _fake_join(monkeypatch, sent)
+    for name, fn in (("status", status), ("combo", combo), ("has_node", has_node), ("upload_image", upload),
+                     ("queue_prompt", queue), ("wait_for", wait_for), ("download_outputs", download), ("interrupt", interrupt)):
+        monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
+    monkeypatch.setattr(ollama_service.OllamaService, "unload", unload)
+
+
+def test_out_of_memory_keeps_the_blockout_as_video_1(monkeypatch):
+    rid = _record()
+    client.post(f"/api/director/recordings/{rid}/finish")
+    sent: dict = {}
+    _h3_fakes(monkeypatch, 2, sent)
+    r = client.post("/api/director/video", data={"recording_id": rid, "auto_refs": "false", "blockout_ref": "false"})
+    assert r.status_code == 200, r.text
+    assert len(sent["wfs"]) == 3
+    for wf in sent["wfs"]:  # every try, even the lightest, has the blockout as <Video 1>
+        r2v = next(n for n in wf.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
+        assert "ref_videos.ref_video_0" in r2v and "<Video 1> is the grey blockout" in r2v["prompt"]
+    last = sent["wfs"][-1]
+    assert last["24"]["inputs"]["custom_width"] == 64 and "22" not in last  # half size, no ControlNet
+    assert "half size" in r.json()["lighter"][0]
+
+
+def test_out_of_memory_everywhere_stops_and_says_so(monkeypatch):
+    rid = _record()
+    client.post(f"/api/director/recordings/{rid}/finish")
+    sent: dict = {}
+    _h3_fakes(monkeypatch, 99, sent)
+    r = client.post("/api/director/video", data={"recording_id": rid, "auto_refs": "false"})
+    assert r.status_code == 502 and "could not be made with the blockout" in r.text

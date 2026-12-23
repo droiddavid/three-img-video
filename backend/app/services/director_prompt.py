@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 
-from app.models.director import ACTION_TYPES
+from app.models.director import ACTION_TYPES, MAX_SHOT_S
 
 ACTION_HELP = {
     "walk_to": "walk to a target object/actor or an 'at' floor point (stops next to it, facing it)",
@@ -30,14 +30,21 @@ ACTION_HELP = {
     "jump_down": "jump down from where they stand to the floor (towards 'at' / the target if given)",
     "jump": "jump (on the spot, or forward towards 'at' / the target, up to 1.5 m)",
     "crouch": "crouch down low (hide, duck) for 'duration' seconds",
+    "drive_to": "a vehicle drives to the target or 'at' point (people: same as walk_to)",
 }
 
-CAMERA_HELP = (
-    "camera.move: 'static' unless the directions ask for a camera move; 'orbit' (circles the subject, amount = "
-    "degrees), 'dolly_in' / 'dolly_out' (moves towards / away, amount = metres), 'dolly_zoom' (vertigo: pulls back "
-    "while zooming in), 'crane_up' / 'crane_down' (rises / sinks, amount = metres), 'track' (moves alongside the "
-    "subject), 'follow' (steadicam behind the subject), 'low_angle' (low camera looking up), 'overhead' (from "
-    "above). camera.subject = the actor the camera is about, or null for everyone."
+SHOT_HELP = (
+    "shots: the shot list, like a film director's. The user doesn't need to know film words: you choose. Start with "
+    "a wide or extreme_wide shot that shows the place and where everyone is, then cut closer (full, medium, close_up) "
+    "on whoever matters at each new moment, and back out wide when people or vehicles travel far. Cut at every new "
+    "beat; most shots are 2-6 s, never longer than " + f"{MAX_SHOT_S:.0f}" + " s. Each shot: start (seconds from the "
+    "beginning, first one 0), size, angle ('eye'; 'high' looks down and makes things small; 'low' looks up and makes "
+    "them big and heroic; 'overhead'; 'ground'), lens in mm (optional: 18-24 wide, 35-50 normal, 85-135 tight), "
+    "move ('static', 'pan' turns to follow, 'track' moves alongside, 'follow' behind, 'dolly_in' / 'dolly_out', "
+    "'crane_up' / 'crane_down', 'orbit', 'handheld' for tension), subject (the actor id it is about, or null for "
+    "everyone), side ('audience' = from the usual camera side, or 'front' / 'left' / 'right' / 'behind' the subject) "
+    "and beat (one plain sentence on what happens in that shot). Time the shots to the actions: a walk takes about "
+    "1 s per metre, a run 1 s per 3 m, a car 1 s per 8-10 m."
 )
 
 
@@ -67,7 +74,7 @@ def where_seen(x: float, z: float, view) -> str:
 
 
 def director_messages(instructions: str, objects: list[dict], floor: dict, camera: dict, current: dict | None,
-                      max_seconds: float) -> list[dict]:
+                      max_seconds: float, focus: dict | None = None) -> list[dict]:
     view = _view(camera or {})
     things = [
         {"id": o["id"], "what": o.get("label") or o.get("kind"), "x": round(o["position"][0], 2),
@@ -77,34 +84,33 @@ def director_messages(instructions: str, objects: list[dict], floor: dict, camer
     ]
     actions = "\n".join(f"- {k}: {ACTION_HELP.get(k, k)}" for k in ACTION_TYPES)
     system = (
-        "You are the director of a short film shot on a 3D stage. Mannequins act out your script; afterwards a video "
-        "model paints real people over them, so every person in the film must be an actor in your script and "
-        "nobody else may appear.\n"
+        "You are the director of a short film shot on a 3D stage. Grey mannequins and grey vehicles act out your "
+        "script; afterwards a video model paints the real thing over them, so every person and every moving vehicle "
+        "in the film must be in your cast, and nobody else may appear.\n"
         "Write a JSON script:\n"
-        "- actors: one per person the user asks for (ids 'a', 'b', ...). description = how they look in the final "
-        "video (age, build, clothes, hair), invented if the user gave none. start = [x, z] floor point where they "
-        "begin, inside the floor area, not inside furniture, and in front of the camera so they are seen; or "
-        "start_near = an object id. facing in degrees (0 = away from the camera, 180 = towards it). "
-        "start_pose = 'sitting' if they are already seated when the film starts (with start_near = the seat). "
-        "enters_from = 'left' / 'right' / 'back' / 'front' (as the camera sees it) if they walk into the scene; "
-        "they then start at that edge, so their first action should take them in. 'seen' on each object tells you "
-        "where it is in the camera's picture: use it for left/right in the directions.\n"
-        "- props: small things the directions mention that are not in scene_objects (a bag, a cup, a phone, "
-        "flowers...). Give id, label, size [w, h, d] in metres, color, and held_by = the actor carrying it from the "
-        "start, or on = the object it rests on. Use the prop id as the target of pick_up / put_down / give. "
-        "Someone who already holds a prop doesn't pick it up.\n"
+        "- actors: the cast. One per person the user asks for (kind 'person'), and one per vehicle that moves or "
+        "matters to the story (kind 'vehicle': car, bus, bike, boat...; size = [width, height, length] in metres). "
+        "Ids 'a', 'b', ... name = how the user calls them. description = how they look in the final video "
+        "(people: age, build, clothes, hair; vehicles: make, colour), invented if the user gave none. start = [x, z] "
+        "floor point where they begin, inside the floor area, not inside objects, in front of the camera; or "
+        "start_near = an object id. facing in degrees (0 = away from the camera, 180 = towards it). start_pose = "
+        "'sitting' if they are seated when the film starts (with start_near = the seat). enters_from = 'left' / "
+        "'right' / 'back' / 'front' (as the camera sees it) if they come into the scene; their first action then "
+        "takes them in. 'seen' on each object tells you where it is in the camera's picture: use it for left/right.\n"
+        "- props: small things the directions mention that are not in scene_objects (a bag, a cup, a phone...). "
+        "Give id, label, size [w, h, d] in metres, color, and held_by = the actor carrying it from the start, or on = "
+        "the object it rests on. Use the prop id as the target of pick_up / put_down / give.\n"
         "- actions, in order for each actor; an actor's next action starts when the previous one ends unless you "
-        "give 'start' (seconds) to make actors act at the same time. Only these types:\n"
+        "give 'start' (seconds) so things happen together. speed = 'slow' / 'fast' when the story needs it. "
+        "Vehicles only use drive_to, turn_to and wait. Only these types:\n"
         f"{actions}\n"
         "- target must be an id from the scene list, a prop id or an actor id; or give 'at' [x, z] for a floor point.\n"
-        "- leave duration empty unless the directions say how long; the stage times walks by distance and gives "
-        "each action a natural length.\n"
+        "- leave duration empty unless the directions say how long; the stage times walks by distance.\n"
         f"- keep the whole film under about {max_seconds:.0f} seconds.\n"
-        f"- {CAMERA_HELP}\n"
-        "- video_prompt: one paragraph for the video model describing the people (matching the descriptions), what "
-        "they do, and the setting's look. No camera moves.\n"
-        "Do only what the user asks, in the order they ask; add small natural moves (turning to face, looking) only "
-        "where needed to make it read."
+        f"- {SHOT_HELP}\n"
+        "- video_prompt: one paragraph for the video model about the place's look, light and mood. No camera words.\n"
+        "The user may be a child, a senior or a professional, and may give only one line: fill in what a good "
+        "director would, but keep everything the user asked for, in the order they asked."
     )
     user = {
         "directions": instructions.strip(),
@@ -114,5 +120,11 @@ def director_messages(instructions: str, objects: list[dict], floor: dict, camer
     }
     if current:
         user["current_script"] = current
-        user["note"] = "Change the current script as the directions say; keep everything else."
+        user["note"] = ("The directions are a correction to the current script. Change only what they ask for and "
+                        "whatever has to change with it (timing, shots); keep everything else exactly as it is.")
+        if focus and focus.get("time") is not None:
+            t = float(focus["time"])
+            shot = focus.get("shot")
+            user["note"] += (f" The user paused the film at {t:.1f} s" + (f" (shot {int(shot) + 1})" if shot is not None else "")
+                             + " and wrote this about what they saw there.")
     return [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(user)}]

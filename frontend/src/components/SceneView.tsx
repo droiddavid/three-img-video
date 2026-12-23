@@ -272,7 +272,7 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
       if (stage?.previewShot && stage.plan && stage.cameraMove !== 'static') {
         const cam = camera as THREE.PerspectiveCamera;
         const base = { position: new THREE.Vector3(...spec.camera.position), target: new THREE.Vector3(...spec.camera.target), fov: spec.camera.fov ?? 50 };
-        const c = stage.cameraAt(stage.time, base);
+        const c = stage.cameraAt(stage.time, base, cam.aspect);
         cam.position.copy(c.position);
         cam.fov = c.fov;
         cam.lookAt(c.target);
@@ -539,7 +539,7 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
           };
           const placeCamera = (t: number) => {
             if (!moving) return;
-            const c = o.stage.cameraAt(t, base);
+            const c = o.stage.cameraAt(t, base, o.width / o.height);
             cam.position.copy(c.position);
             cam.fov = c.fov;
             cam.lookAt(c.target);
@@ -575,24 +575,32 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
           // one depth range for the whole clip (no flicker): the scene's extent seen from this camera
           const box = new THREE.Box3().setFromObject(root.current ?? scene);
           box.union(new THREE.Box3().setFromObject(o.stage.group));
-          let near = Infinity, far = 0;
-          for (const tt of moving ? [0, 0.25, 0.5, 0.75, 1].map((f) => f * (o.frames - 1) / o.fps) : [0]) {
+          // one depth range per shot (no flicker within a shot; a cut may change it): the scene's extent as seen
+          const shotOf = (t: number) => (o.stage.shots.length ? o.stage.shotAt(t) : 0);
+          const ranges = new Map<number, [number, number]>();
+          const times = moving ? Array.from({ length: 41 }, (_, k) => (k / 40) * (o.frames - 1) / o.fps) : [0];
+          for (const tt of times) {
             placeCamera(tt);
+            const r = ranges.get(shotOf(tt)) ?? [Infinity, 0];
             for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
               const d = -new THREE.Vector3(x, y, z).applyMatrix4(cam.matrixWorldInverse).z;
-              near = Math.min(near, d);
-              far = Math.max(far, d);
+              r[0] = Math.min(r[0], d);
+              r[1] = Math.max(r[1], d);
             }
+            ranges.set(shotOf(tt), r);
           }
-          near = Math.max(0.05, near);
-          far = Math.min(Math.max(far, near + 1), near + 40);
+          for (const [k, r] of ranges) {
+            const n = Math.max(0.05, r[0]);
+            ranges.set(k, [n, Math.min(Math.max(r[1], n + 1), n + 40)]);
+          }
+          const [near, far] = ranges.get(0) ?? [0.05, 40];
           const depthMat = new THREE.ShaderMaterial({
             uniforms: { uNear: { value: near }, uFar: { value: far } },
             vertexShader: 'varying float vZ; void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vZ = -mv.z; gl_Position = projectionMatrix * mv; }',
             fragmentShader: 'uniform float uNear; uniform float uFar; varying float vZ; void main(){ float d = clamp((vZ-uNear)/(uFar-uNear),0.0,1.0); gl_FragColor = vec4(vec3(pow(1.0-d,1.4)),1.0); }',
             side: THREE.DoubleSide,
           });
-          if (o.kinds.includes('beauty')) {
+          if (o.kinds.includes('beauty') || o.kinds.includes('grey')) {
             // the empty set (actors hidden, props kept) from the opening camera: the source of the "place" picture,
             // so the photo of the place has no people in it to compete with the character sheets
             o.stage.setTime(0);
@@ -618,6 +626,11 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
             if (o.cancelled?.()) throw new Error('Stopped');
             o.stage.setTime(i / o.fps);
             placeCamera(i / o.fps);
+            const rg = ranges.get(shotOf(i / o.fps));
+            if (rg) {
+              depthMat.uniforms.uNear.value = rg[0];
+              depthMat.uniforms.uFar.value = rg[1];
+            }
             applyCutaway.current();
             if (o.kinds.includes('beauty')) {
               scene.background = bg;

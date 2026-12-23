@@ -9,21 +9,41 @@ from pydantic import BaseModel, Field, field_validator
 ActionType = Literal[
     "walk_to", "run_to", "turn_to", "look_at", "wait", "sit", "stand_up", "pick_up", "put_down", "give",
     "reach", "point", "wave", "talk", "nod", "shake_head", "handshake", "hug", "clap", "bow",
-    "climb_onto", "vault_over", "jump_down", "jump", "crouch",
+    "climb_onto", "vault_over", "jump_down", "jump", "crouch", "drive_to",
 ]
 ACTION_TYPES: tuple[str, ...] = ActionType.__args__  # type: ignore[attr-defined]
 
 
 class Actor(BaseModel):
+    """One member of the cast: a person, or a vehicle (car, bus, bike, boat...) that moves in the film."""
     id: str = Field(min_length=1, max_length=24)
     name: str = ""
-    description: str = ""  # how the person looks in the final video (clothes, age, hair): goes into the video prompt
+    description: str = ""  # how they look in the final video (clothes, age, hair / make, colour): goes into the video prompt
+    kind: Literal["person", "vehicle"] = "person"
+    size: list[float] | None = None  # vehicles: width, height, length in metres
     height: float = Field(1.72, ge=0.9, le=2.2)
     start: list[float] = Field(default_factory=lambda: [0.0, 0.0])  # floor point [x, z]
     start_near: str | None = None  # or: next to this scene object / actor
     facing: float = 0.0  # degrees, 0 = towards -z (into the scene), 90 = towards +x
     start_pose: Literal["standing", "sitting"] = "standing"  # sitting: on start_near (a seat), or on the spot
     enters_from: Literal["left", "right", "back", "front"] | None = None  # walks in from that edge, as the camera sees it
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _kind(cls, v):
+        return "vehicle" if str(v or "").strip().lower() in ("vehicle", "car", "bus", "truck", "van", "bike", "bicycle",
+                                                              "motorbike", "motorcycle", "boat", "train", "tram") else "person"
+
+    @field_validator("size", mode="before")
+    @classmethod
+    def _vsize(cls, v):
+        if not isinstance(v, (list, tuple)) or len(v) < 3:
+            return None
+        try:
+            w, h, l = (float(x) for x in v[:3])
+        except (TypeError, ValueError):
+            return None
+        return [min(4.0, max(0.4, w)), min(5.0, max(0.6, h)), min(30.0, max(1.0, l))]
 
     @field_validator("enters_from", mode="before")
     @classmethod
@@ -51,6 +71,13 @@ class Action(BaseModel):
     start: float | None = Field(None, ge=0)  # seconds; None = right after this actor's previous action
     duration: float | None = Field(None, gt=0, le=60)
     say: str | None = None  # for "talk": the line (shown as a caption, and the mouth/gesture timing)
+    speed: Literal["slow", "normal", "fast"] | None = None  # how fast a walk / run / drive goes
+
+    @field_validator("speed", mode="before")
+    @classmethod
+    def _speed(cls, v):
+        v = str(v or "").strip().lower()
+        return v if v in ("slow", "normal", "fast") else None
 
 
 class Prop(BaseModel):
@@ -92,12 +119,83 @@ class Shot(BaseModel):
         return v if v in CAMERA_MOVES else "static"
 
 
+ShotSize = Literal["extreme_wide", "wide", "full", "medium", "close_up", "extreme_close_up"]
+SHOT_SIZES: tuple[str, ...] = ShotSize.__args__  # type: ignore[attr-defined]
+ShotAngle = Literal["eye", "high", "low", "overhead", "ground"]
+SHOT_ANGLES: tuple[str, ...] = ShotAngle.__args__  # type: ignore[attr-defined]
+ShotMove = Literal["static", "pan", "track", "follow", "dolly_in", "dolly_out", "crane_up", "crane_down", "orbit", "handheld"]
+SHOT_MOVES: tuple[str, ...] = ShotMove.__args__  # type: ignore[attr-defined]
+ShotSide = Literal["front", "left", "right", "behind", "audience"]
+SHOT_SIDES: tuple[str, ...] = ShotSide.__args__  # type: ignore[attr-defined]
+# The lens each shot size gets when the script names none (35 mm full-frame equivalent).
+DEFAULT_LENS = {"extreme_wide": 18, "wide": 24, "full": 35, "medium": 50, "close_up": 85, "extreme_close_up": 100}
+MAX_SHOT_S = 15.0  # one MiniMax H3 clip
+
+
+def _pick(v, allowed: tuple[str, ...], default: str, aliases: dict[str, str] | None = None) -> str:
+    v = str(v or "").strip().lower().replace(" ", "_").replace("-", "_")
+    v = (aliases or {}).get(v, v)
+    return v if v in allowed else default
+
+
+class ShotSpec(BaseModel):
+    """One shot of the shot list: from `start` until the next shot's start (a cut). Sizes, angles and lenses are
+    film words the AI picks; the user never has to."""
+    start: float = Field(0.0, ge=0)  # seconds
+    end: float | None = None  # filled in by the stage once the timing is known
+    size: ShotSize = "wide"
+    angle: ShotAngle = "eye"
+    lens: float | None = Field(None, ge=10, le=300)  # mm; None = the usual lens for the size
+    move: ShotMove = "static"
+    subject: str | None = None  # an actor id (None = the whole action)
+    side: ShotSide = "audience"  # where the camera stands: the audience's side, or in front / left / right / behind the subject
+    beat: str = ""  # what happens in this shot, in plain words
+
+    @field_validator("size", mode="before")
+    @classmethod
+    def _size(cls, v):
+        return _pick(v, SHOT_SIZES, "wide", {"establishing": "extreme_wide", "long": "wide", "medium_wide": "full",
+                                             "cowboy": "full", "medium_close_up": "close_up", "closeup": "close_up",
+                                             "close": "close_up", "ecu": "extreme_close_up", "cu": "close_up",
+                                             "mcu": "close_up", "ms": "medium", "ws": "wide", "ews": "extreme_wide"})
+
+    @field_validator("angle", mode="before")
+    @classmethod
+    def _angle(cls, v):
+        return _pick(v, SHOT_ANGLES, "eye", {"eye_level": "eye", "high_angle": "high", "low_angle": "low",
+                                              "birds_eye": "overhead", "top_down": "overhead", "worms_eye": "ground"})
+
+    @field_validator("move", mode="before")
+    @classmethod
+    def _move(cls, v):
+        return _pick(v, SHOT_MOVES, "static", {"locked_off": "static", "tracking": "track", "steadicam": "follow",
+                                               "push_in": "dolly_in", "pull_out": "dolly_out", "pull_back": "dolly_out",
+                                               "tilt": "pan", "crane": "crane_up", "boom_up": "crane_up",
+                                               "boom_down": "crane_down", "arc": "orbit", "hand_held": "handheld"})
+
+    @field_validator("side", mode="before")
+    @classmethod
+    def _side(cls, v):
+        return _pick(v, SHOT_SIDES, "audience", {"camera": "audience", "back": "behind", "rear": "behind",
+                                                  "side": "left", "profile": "left", "frontal": "front"})
+
+    @field_validator("lens", mode="before")
+    @classmethod
+    def _lens(cls, v):
+        try:
+            f = float(str(v).lower().replace("mm", "").strip()) if v not in (None, "") else None
+        except ValueError:
+            return None
+        return None if f is None or not 10 <= f <= 300 else f
+
+
 class Script(BaseModel):
     title: str = "Untitled scene"
     actors: list[Actor] = Field(default_factory=list, max_length=8)
     actions: list[Action] = Field(default_factory=list, max_length=80)
     props: list[Prop] = Field(default_factory=list, max_length=12)
-    camera: Shot = Field(default_factory=Shot)
+    camera: Shot = Field(default_factory=Shot)  # older scripts: one camera move for the whole film
+    shots: list[ShotSpec] = Field(default_factory=list, max_length=40)  # the shot list (cuts and lenses)
     video_prompt: str = ""  # what the final photoreal video shows (people's looks, mood, light)
     notes: list[str] = Field(default_factory=list)
 
@@ -129,7 +227,12 @@ class Script(BaseModel):
         cam = self.camera
         if cam.subject and cam.subject not in ids:
             cam = cam.model_copy(update={"subject": None})
-        return self.model_copy(update={"actions": acts, "actors": actors, "props": props, "notes": notes, "camera": cam})
+        shots = sorted((s if not s.subject or s.subject in ids else s.model_copy(update={"subject": None})
+                        for s in self.shots), key=lambda s: s.start)
+        if shots and shots[0].start > 0:
+            shots[0] = shots[0].model_copy(update={"start": 0.0})
+        return self.model_copy(update={"actions": acts, "actors": actors, "props": props, "notes": notes, "camera": cam,
+                                       "shots": shots})
 
 
 # Plain-language cues for each kind of action (any scene: these are about what people do, not where).
@@ -153,6 +256,7 @@ _CUES: dict[str, str] = {
     "climb_onto": r"\bclimb|\bscal(e|es|ing)\b|\bclambers?\b",
     "jump_down": r"\bjumps?\s+(down|off)\b|\bdrops?\s+(down|off)\b|\bleaps?\s+(down|off)\b",
     "crouch": r"\bcrouch|\bduck(s|ing)?\b|\bhides?\s+behind\b|\bsquat",
+    "drive_to": r"\bdriv(e|es|ing)\b|\bdrove\b|\bpulls?\s+(up|in|away|out)\b",
 }
 
 
@@ -164,6 +268,9 @@ def missing_actions(instructions: str, script: "Script") -> list[str]:
     have = {a.type for a in script.actions}
     if any(x.start_pose == "sitting" for x in script.actors):
         have.add("sit")  # "a man sitting nearby" is a starting state
+    vehicles = {x.id for x in script.actors if x.kind == "vehicle"}
+    if any(a.actor in vehicles and a.type in ("walk_to", "run_to", "drive_to") for a in script.actions):
+        have.add("drive_to")  # a vehicle moving is driving, whatever the verb
     out = []
     for kind, cue in _CUES.items():
         if kind in have or not re.search(cue, text):
@@ -184,11 +291,13 @@ def script_schema() -> dict:
             "title": {"type": "string"},
             "actors": {"type": "array", "items": {"type": "object", "properties": {
                 "id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"},
+                "kind": {"type": "string", "enum": ["person", "vehicle"]},
+                "size": {"type": ["array", "null"], "items": {"type": "number"}},
                 "height": {"type": "number"}, "start": {"type": "array", "items": {"type": "number"}},
                 "start_near": {"type": ["string", "null"]}, "facing": {"type": "number"},
                 "start_pose": {"type": "string", "enum": ["standing", "sitting"]},
                 "enters_from": {"type": ["string", "null"], "enum": ["left", "right", "back", "front", None]},
-            }, "required": ["id", "description", "start", "facing", "start_pose", "enters_from"]}},
+            }, "required": ["id", "kind", "description", "start", "facing", "start_pose", "enters_from"]}},
             "props": {"type": "array", "items": {"type": "object", "properties": {
                 "id": {"type": "string"}, "label": {"type": "string"}, "size": {"type": "array", "items": {"type": "number"}},
                 "color": {"type": "string"}, "held_by": {"type": ["string", "null"]}, "on": {"type": ["string", "null"]},
@@ -198,12 +307,15 @@ def script_schema() -> dict:
                 "target": {"type": ["string", "null"]}, "at": {"type": ["array", "null"], "items": {"type": "number"}},
                 "start": {"type": ["number", "null"]}, "duration": {"type": ["number", "null"]},
                 "say": {"type": ["string", "null"]},
+                "speed": {"type": ["string", "null"], "enum": ["slow", "normal", "fast", None]},
             }, "required": ["actor", "type"]}},
-            "camera": {"type": "object", "properties": {
-                "move": {"type": "string", "enum": list(CAMERA_MOVES)}, "subject": {"type": ["string", "null"]},
-                "amount": {"type": ["number", "null"]},
-            }, "required": ["move"]},
+            "shots": {"type": "array", "items": {"type": "object", "properties": {
+                "start": {"type": "number"}, "size": {"type": "string", "enum": list(SHOT_SIZES)},
+                "angle": {"type": "string", "enum": list(SHOT_ANGLES)}, "lens": {"type": ["number", "null"]},
+                "move": {"type": "string", "enum": list(SHOT_MOVES)}, "subject": {"type": ["string", "null"]},
+                "side": {"type": "string", "enum": list(SHOT_SIDES)}, "beat": {"type": "string"},
+            }, "required": ["start", "size", "angle", "move", "beat"]}},
             "video_prompt": {"type": "string"},
         },
-        "required": ["title", "actors", "props", "actions", "video_prompt"],
+        "required": ["title", "actors", "props", "actions", "shots", "video_prompt"],
     }
