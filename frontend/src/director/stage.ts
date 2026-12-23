@@ -6,6 +6,7 @@ import type { Prop, Shot, ShotSpec } from './types';
 import { resolveShots, shotIndexAt, ShotCamera } from './shots';
 import { buildNav, type NavGrid } from './nav';
 import { makeVehicle } from '../three/vehicles';
+import { namedSpots } from '../three/street';
 import type { Script } from './types';
 
 /** Actor colours in the grey guide video (same order as GUIDE_COLOURS in backend/app/models/director.py). */
@@ -30,8 +31,17 @@ export class Stage {
   private actors = new Map<string, Mannequin>();
   /** Vehicles in the cast (grey boxes on wheels). */
   private cars = new Map<string, THREE.Group>();
+  /** The stage's scene objects (for shots on a place). */
+  private objects: SceneObject[] = [];
   /** The shot list fitted to the animation (always at least one shot). */
   shots: ShotSpec[] = [];
+
+  /** The user changed shots by hand (typed a shot line, or kept a view): use these, as they are. */
+  setShots(shots: ShotSpec[]) {
+    this.shots = shots.map((x) => ({ ...x }));
+    this.shotCam = null;
+    this.onTime?.(this.time);
+  }
   private shotCam: { key: string; cam: ShotCamera } | null = null;
   private script: Script | null = null;
   private moved = new Map<string, { obj: THREE.Object3D; pos: THREE.Vector3; parent: THREE.Object3D | null }>();
@@ -75,6 +85,7 @@ export class Stage {
     this.groundCache.clear();
     this.restoreObjects();
     this.unhideObjects();
+    this.objects = objects;
     this.nav = await buildNav(objects);
     const heights = new Map(objects.map((o) => [o.id, { y: o.position[1], h: o.size[1] }]));
     this.group.clear();
@@ -102,7 +113,7 @@ export class Stage {
         }
         const car = makeVehicle(size, TINTS[i % TINTS.length]);
         car.name = `actor:${a.id}`;
-        car.userData = { actor: a.id, name: a.name || a.id, vehicle: true };
+        car.userData = { actor: a.id, name: a.name || a.id, vehicle: true, size };
         this.group.add(car);
         this.cars.set(a.id, car);
         return;
@@ -178,7 +189,7 @@ export class Stage {
     const ray = new THREE.Raycaster(new THREE.Vector3(x, maxY, z), new THREE.Vector3(0, -1, 0), 0, maxY + 0.01);
     const targets: THREE.Object3D[] = [];
     this.scene.traverse((o) => {
-      if ((o as THREE.Mesh).isMesh && o.visible && !isUnder(o, this.group)) targets.push(o);
+      if ((o as THREE.Mesh).isMesh && o.visible && !isUnder(o, this.group) && !hiddenByCast(o)) targets.push(o);
     });
     this.scene.updateMatrixWorld(true);
     const hit = ray.intersectObjects(targets, false).find((h) => !h.face || h.face.normal.clone().transformDirection(h.object.matrixWorld).y > 0.5);
@@ -217,15 +228,19 @@ export class Stage {
     const plan = this.plan!;
     const solid: THREE.Object3D[] = [];
     this.scene?.traverse((o) => {
-      if (!(o as THREE.Mesh).isMesh || isUnder(o, this.group)) return;
+      if (!(o as THREE.Mesh).isMesh) return;
       for (let p: THREE.Object3D | null = o; p; p = p.parent) {
-        // walls and ceilings are cut away when the camera is outside them; floors and ground are underfoot
-        // (and what hangs on walls goes with them)
-        if (['wall', 'ceiling', 'floor', 'terrain', 'water', 'path', 'window', 'door', 'picture', 'painting', 'mirror',
-          'curtain', 'blind', 'sky'].includes(p.userData?.kind)) return;
+        // walls and ceilings are cut away when the camera is outside them; floors, roads and ground are underfoot
+        // (and what hangs on walls goes with them); a scene object a cast member stands in for is not there
+        if (['wall', 'ceiling', 'floor', 'terrain', 'water', 'path', 'road', 'window', 'door', 'picture', 'painting', 'mirror',
+          'curtain', 'blind', 'sky'].includes(p.userData?.kind) || p.userData?.castHidden) return;
       }
+      // the cast's vehicles block the view too (people don't: they are what we film)
+      if (isUnder(o, this.group) && ![...this.cars.values()].some((c) => isUnder(o, c))) return;
       solid.push(o);
     });
+    const carOf = (o: THREE.Object3D) => [...this.cars.values()].find((c) => isUnder(o, c));
+    const spots = new Map(namedSpots(this.objects).map((p) => [p.id, p]));
     const ray = new THREE.Raycaster();
     const actorsById = new Map(this.script?.actors.map((a) => [a.id, a]) ?? []);
     const cam = new ShotCamera(this.shots, {
@@ -238,7 +253,8 @@ export class Stage {
         const ids = id ? [id] : [...plan.tracks.keys()];
         const people = ids.filter((x) => !plan.vehicles.has(x));
         if (people.length) return { h: Math.max(...people.map((x) => plan.heights.get(x) ?? 1.72)), len: 0.5, vehicle: false };
-        const sz = ids.map((x) => actorsById.get(x)?.size ?? CAR);
+        // the size it was built at (a bus standing in for the place's bus is bus-sized, whatever the script says)
+        const sz = ids.map((x) => (this.cars.get(x)?.userData.size as [number, number, number] | undefined) ?? actorsById.get(x)?.size ?? CAR);
         return { h: Math.max(...sz.map((q) => q[1])), len: Math.max(...sz.map((q) => q[2])), vehicle: true };
       },
       clear: (from, to) => {
@@ -247,8 +263,22 @@ export class Stage {
         if (len < 1e-3 || !solid.length) return Infinity;
         ray.set(from, d.normalize());
         ray.far = len;
-        const hit = ray.intersectObjects(solid, false).find((h) => (h.object as THREE.Mesh).visible !== false);
+        const hit = ray.intersectObjects(solid, false).find((h) => {
+          if ((h.object as THREE.Mesh).visible === false) return false;
+          // the vehicle we are filming (the look point is inside it) doesn't hide itself
+          const car = carOf(h.object);
+          return !(car && new THREE.Box3().setFromObject(car).expandByScalar(0.3).containsPoint(from));
+        });
         return hit ? hit.distance : Infinity;
+      },
+      place: (id) => {
+        const p = spots.get(id);
+        if (p) return { pos: new THREE.Vector3(p.x, this.groundAt(p.x, p.z, 0), p.z), h: 3, len: p.size };
+        const o = this.objects.find((x) => x.id === id);
+        if (!o) return null;
+        const g = this.scene?.getObjectByName(id);
+        const y = g ? g.position.y : o.position[1];
+        return { pos: new THREE.Vector3(o.position[0], y, o.position[2]), h: Math.max(0.3, o.size[1]), len: Math.max(o.size[0], o.size[2]) };
       },
     });
     this.shotCam = { key, cam };
@@ -452,6 +482,12 @@ export class Stage {
     this.actors.clear();
     this.cars.clear();
   }
+}
+
+/** Inside a scene object a cast member stands in for (hidden while the cast is on stage). */
+function hiddenByCast(o: THREE.Object3D) {
+  for (let p: THREE.Object3D | null = o; p; p = p.parent) if (p.userData?.castHidden) return true;
+  return false;
 }
 
 function isUnder(o: THREE.Object3D, root: THREE.Object3D) {

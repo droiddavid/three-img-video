@@ -196,3 +196,11 @@ label.button { background: #262931; border: 1px solid #363a44; border-radius: 6p
 .warn { color: #ffcc80; font-size: 12px; margin: 0; }
 .muted { color: var(--muted); font-size: 12px; }
 .error-banner { top: auto; bottom: 10px; }
+
+/* Blockout: camera view / look around */
+.maker .viewmode { display: inline-flex; margin: 6px 0; border: 1px solid #3a3f4b; border-radius: 8px; overflow: hidden; }
+.maker .viewmode button { border: 0; border-radius: 0; background: transparent; padding: 6px 12px; }
+.maker .viewmode button.on { background: var(--accent); color: #1a1205; }
+.maker button.small { padding: 3px 10px; font-size: 0.85em; }
+.maker .shot-edit { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; }
+.maker .shot-edit textarea { width: 100%; }

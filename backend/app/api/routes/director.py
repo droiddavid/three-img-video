@@ -18,6 +18,7 @@ from app.models.director import GUIDE_COLOURS, Script, cast_scene_vehicles, miss
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
 from app.services import auto_refs, shot_list
 from app.services.script_repair import repair
+from app.services.street_layout import spots
 from app.services.comfyui_workflows import (
     TXT2IMG_NEGATIVE,
     h3_control_video_workflow,
@@ -49,6 +50,21 @@ class PlanRequest(BaseModel):
     job_id: str = ""
 
 
+def _keep_hand_cameras(script: Script, req: "PlanRequest") -> Script:
+    """Views the user placed by hand stay with their shots through a correction (the AI never sees cameras as
+    something to change), unless the correction is about that very shot."""
+    if not req.current or not script.shots:
+        return script
+    focus = (req.focus or {}).get("shot")
+    old = req.current.shots
+    shots = []
+    for i, s in enumerate(script.shots):
+        if s.camera is None and i < len(old) and old[i].camera and i != focus:
+            s = s.model_copy(update={"camera": old[i].camera})
+        shots.append(s)
+    return script.model_copy(update={"shots": shots})
+
+
 @router.post("/plan")
 async def plan(req: PlanRequest):
     """Directions in plain words -> a timed script for the mannequins on the current stage."""
@@ -56,6 +72,7 @@ async def plan(req: PlanRequest):
     started = time.perf_counter()
     objects = [o for o in req.objects if isinstance(o.get("position"), list) and isinstance(o.get("size"), list)][:120]
     ids = {str(o.get("id")) for o in objects}
+    places = {p["id"] for p in spots(objects)}
     ollama = OllamaService()
 
     async def work() -> dict:
@@ -91,7 +108,8 @@ async def plan(req: PlanRequest):
             if missing and best is not None and len(missing_actions(req.instructions, best)) < len(missing):
                 script = best
             out = repair(cast_scene_vehicles(script, objects, f"{req.place} {req.instructions}"), objects,
-                         f"{req.place}\n{req.instructions}", req.max_seconds).validated(ids)
+                         f"{req.place}\n{req.instructions}", req.max_seconds).validated(ids, places)
+            out = _keep_hand_cameras(out, req)
             left = missing_actions(req.instructions, out)
             if left:
                 out = out.model_copy(update={"notes": out.notes + ["The directions mention " + ", ".join(left)
@@ -99,7 +117,7 @@ async def plan(req: PlanRequest):
             return out.model_dump()
         if best is not None:
             return repair(cast_scene_vehicles(best, objects, f"{req.place} {req.instructions}"), objects,
-                          f"{req.place}\n{req.instructions}", req.max_seconds).validated(ids).model_dump()
+                          f"{req.place}\n{req.instructions}", req.max_seconds).validated(ids, places).model_dump()
         raise OllamaError(f"The model did not return a usable script: {last}")
 
     try:

@@ -27,6 +27,7 @@ _LEFT = re.compile(r"\b(drive|drives|driving|traffic keeps?)\s+on\s+the\s+left\b
 _ROAD_PART = re.compile(r"\b(side ?walks?|pavements?|curbs?|kerbs?|parking|lanes?|road ?surface|asphalt|tarmac|carriageway|"
                         r"median|gutter)\b", re.I)
 _PARKED = re.compile(r"\bpark(ed|ing)?\b", re.I)
+_FLAT = {"road", "terrain", "path", "plane", "floor", "rug", "water", "forest", "mesh"}
 
 
 def _rot(o: dict) -> float:
@@ -171,6 +172,31 @@ def tidy_streets(objects: list[dict], text: str) -> tuple[list[dict], list[str]]
         kept.append(o)
     objects = kept
 
+    # things that stand on the street side (a bus stop, a bench, a lamp, a kiosk) go on the sidewalk, not in traffic
+    for o in objects:
+        if o.get("kind") in _FLAT or _vehicle_like(o) or float((o.get("size") or [1, 1, 1])[1]) < 0.3:
+            continue
+        r = on_road(o)
+        if r is None:
+            continue
+        lay = layout(r)
+        p = o["position"]
+        lx, lz = to_local(r, p[0], p[2])
+        if abs(lx) >= lay["half"]:
+            continue
+        side = 1 if lx >= 0 else -1
+        walk = max(MIN_SIDEWALK, (float(r["size"][0]) - 2 * lay["half"]) / 2)
+        depth = min(float(o["size"][0]), float(o["size"][2]))
+        nx = side * (lay["half"] + max(walk / 2, min(walk - 0.2, 0.6 + depth / 2)))
+        x, z = to_world(r, nx, lz)
+        p[0], p[2] = round(x, 3), round(z, 3)
+        if o.get("kind") == "shelter":  # its open side faces the road
+            a = _rot(r)
+            rot = list(o.get("rotation") or [0, 0, 0])
+            rot[1] = round(math.degrees(math.atan2(-side * math.cos(a), side * math.sin(a))), 2)
+            o["rotation"] = rot
+        notes.append(f"Moved '{o.get('label') or o.get('id')}' out of the traffic onto the sidewalk.")
+
     # vehicles on a road: into the nearest lane of their kind, facing the way that lane's traffic goes
     queues: dict[tuple[str, float], list[dict]] = {}
     for o in objects:
@@ -216,3 +242,46 @@ def tidy_streets(objects: list[dict], text: str) -> tuple[list[dict], list[str]]
             step = (o.get("repeat_step") or [0, 0, 0])[2] if reps > 1 else 0
             front = along - half_len - max(0, reps - 1) * abs(float(step or 0))
     return objects, notes
+
+
+def crossings(o: dict, roads: list[dict]) -> list[tuple[float, float, dict]]:
+    """Where other roads cross this one, as stretches of its local z (their carriageway). Mirrors street.ts."""
+    a = _rot(o)
+    out = []
+    lay_o = layout(o)
+    side_o = max(MIN_SIDEWALK, (float(o["size"][0]) - 2 * lay_o["half"]) / 2)
+    for r in roads:
+        if r is o or r.get("id") == o.get("id"):
+            continue
+        b = _rot(r)
+        sin = abs(math.sin(b - a))
+        if sin < 0.35:
+            continue
+        ux, uz, vx, vz = math.sin(a), math.cos(a), math.sin(b), math.cos(b)
+        dx, dz = r["position"][0] - o["position"][0], r["position"][2] - o["position"][2]
+        den = ux * vz - uz * vx
+        t = (dx * vz - dz * vx) / den
+        s_ = (dx * uz - dz * ux) / den
+        if abs(s_) > float(r["size"][2]) / 2 + lay_o["half"] + side_o or abs(t) > float(o["size"][2]) / 2 + 1:
+            continue
+        w = layout(r)["half"] / sin
+        out.append((t - w, t + w, r))
+    return sorted(out, key=lambda g: g[0])
+
+
+def spots(objects: list[dict]) -> list[dict]:
+    """Named places that are not one object: where roads cross ("intersection", "intersection_2"...)."""
+    roads = [o for o in objects if o.get("kind") == "road"]
+    out: list[dict] = []
+    for i, o in enumerate(roads):
+        for r in roads[i + 1:]:
+            gaps = crossings(o, [r])
+            if not gaps:
+                continue
+            t = (gaps[0][0] + gaps[0][1]) / 2
+            x, z = to_world(o, 0.0, t)
+            n = len(out) + 1
+            out.append({"id": "intersection" if n == 1 else f"intersection_{n}",
+                        "what": f"the intersection of {o.get('label') or o.get('id')} and {r.get('label') or r.get('id')}",
+                        "x": round(x, 2), "z": round(z, 2)})
+    return out

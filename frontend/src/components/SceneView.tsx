@@ -32,6 +32,10 @@ export interface SceneHandle {
   depthPass: () => Promise<Blob>;
   /** Back to the scene's own camera (for a measured photo: exactly where the photo was taken), no orbiting. */
   photoView: () => void;
+  /** Where the view's camera is now and what it looks at (to keep a view the user found by looking around). */
+  viewPose: () => { position: [number, number, number]; target: [number, number, number]; fov: number };
+  /** Put the view's camera here (look around from a shot's own camera). */
+  setView: (pose: { position: THREE.Vector3; target: THREE.Vector3; fov?: number }) => void;
   /** Move the camera inside the room at eye level (and close the top with a ceiling) so captures read as a real interior. */
   eyeLevel: () => void;
   /** Orbit the camera once around the target and return JPEG frames. */
@@ -329,6 +333,24 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
           return await toBlob('image/png');
         } finally {
           hidden.forEach((o) => (o.visible = true));
+        }
+      },
+      viewPose: () => {
+        const cam = camera as THREE.PerspectiveCamera;
+        const target = controls.current ? controls.current.target.clone() : new THREE.Vector3(...spec.camera.target);
+        const r = (v: THREE.Vector3) => v.toArray().map((x) => Math.round(x * 1000) / 1000) as [number, number, number];
+        return { position: r(cam.position), target: r(target), fov: Math.round((cam.fov ?? 50) * 10) / 10 };
+      },
+      setView: (pose) => {
+        const cam = camera as THREE.PerspectiveCamera;
+        cam.position.copy(pose.position);
+        if (pose.fov) cam.fov = pose.fov;
+        cam.lookAt(pose.target);
+        cam.updateProjectionMatrix();
+        if (controls.current) {
+          controls.current.autoRotate = false;
+          controls.current.target.copy(pose.target);
+          controls.current.update();
         }
       },
       photoView: () => {

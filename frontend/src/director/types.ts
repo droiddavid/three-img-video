@@ -80,6 +80,8 @@ export interface ShotSpec {
   side?: ShotSide;
   /** what happens, in plain words */
   beat?: string;
+  /** a camera the user placed by hand (looking around the stage): used as it is, the AI never moves it */
+  camera?: { position: [number, number, number]; target: [number, number, number]; fov: number } | null;
 }
 
 export interface Script {

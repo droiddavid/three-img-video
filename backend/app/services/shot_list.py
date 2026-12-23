@@ -40,8 +40,8 @@ def shot_words(shot: dict, names: dict[str, str]) -> str:
             f"{lens_of(shot)} mm lens", MOVE_WORDS.get(shot.get("move") or "static", "")]
     side = SIDE_WORDS.get(shot.get("side") or "audience", "")
     subj = shot.get("subject")
-    if subj and subj in names:
-        bits.append(f"on {names[subj]}" + (f" {side}" if side else ""))
+    if subj:
+        bits.append(f"on {names.get(subj, 'the ' + str(subj).replace('_', ' '))}" + (f" {side}" if side else ""))
     elif side:
         bits.append(side)
     return ", ".join(b for b in bits if b)

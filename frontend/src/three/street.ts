@@ -200,3 +200,24 @@ export function buildShelter(o: SceneObject, g: THREE.Group) {
   add(new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 2.6, 10), frame), w / 2 + 0.5, 1.3, d / 2);
   add(new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.45, 0.45), plain('#d9d9d4', 0.6)), w / 2 + 0.5, 2.45, d / 2);
 }
+
+/** Places on the stage that are not one object, by name: where roads cross ("intersection", "intersection_2"...).
+ * Shots can be on them; the AI director is told about them too (backend street_layout.spots). */
+export function namedSpots(objects: SceneObject[]): { id: string; label: string; x: number; z: number; size: number }[] {
+  const roads = objects.filter((o) => o.kind === 'road');
+  const out: { id: string; label: string; x: number; z: number; size: number }[] = [];
+  for (let i = 0; i < roads.length; i++) {
+    for (let j = i + 1; j < roads.length; j++) {
+      const o = roads[i], r = roads[j];
+      const gap = crossings(o, [r])[0];
+      if (!gap) continue;
+      const t = (gap[0] + gap[1]) / 2;
+      const a = (o.rotation[1] ?? 0) * DEG;
+      const x = o.position[0] + t * Math.sin(a), z = o.position[2] + t * Math.cos(a);
+      const n = out.length + 1;
+      out.push({ id: n === 1 ? 'intersection' : `intersection_${n}`, label: `the intersection of ${o.label || o.id} and ${r.label || r.id}`,
+        x, z, size: 2 * Math.max(roadLayout(o).half, roadLayout(r).half) });
+    }
+  }
+  return out;
+}

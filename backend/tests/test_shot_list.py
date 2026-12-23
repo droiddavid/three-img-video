@@ -178,3 +178,52 @@ def test_a_correction_that_lost_its_first_shot_and_doubled_the_cast_is_repaired(
     assert drives["bus_moving"].at[1] < 11.05 and abs(drives["bus_moving"].at[0] - 4.95) < 0.01
     assert abs((11.05 - drives["bus_moving"].at[1]) - (2.0 - drives["traffic_1"].at[1])) < 0.01
     assert next(a for a in out.actors if a.id == "bus_moving").facing == 0.0
+
+
+def test_crossing_roads_make_an_intersection_and_a_bus_stop_leaves_the_traffic():
+    from app.services.street_layout import spots, tidy_streets
+
+    main = _road(count=2, style="parking", size=[24.0, 0.1, 40.0])
+    cross = {**_road(count=2, size=[24.0, 0.1, 30.0]), "id": "cross", "position": [0.0, 0.0, 20.0], "rotation": [0.0, 90.0, 0.0]}
+    stop = {"id": "stop", "kind": "shelter", "label": "Bus Stop", "position": [3.0, 0.0, 5.0], "size": [3.5, 2.6, 1.6],
+            "rotation": [0.0, 0.0, 0.0]}
+    out, notes = tidy_streets([main, cross, stop], "a street with a cross street")
+    s = next(o for o in out if o["id"] == "stop")
+    assert s["position"][0] > 3.3 + 2.4 and s["rotation"][1] == -90.0 and notes  # on the right sidewalk, open to the road
+    assert spots(out) == [{"id": "intersection", "what": "the intersection of street and street", "x": 0.0, "z": 20.0}]
+
+
+def test_traffic_boxes_in_a_slow_bus_and_vehicles_only_stand_in_for_vehicles():
+    from app.models.director import Script
+    from app.services.script_repair import repair
+
+    road = _road(count=4, style="parking")
+    bus = _car("bus", "City Bus", 4.95, 10.0, (2.55, 3.2, 12), rot=-180)
+    script = Script.model_validate({
+        "actors": [{"id": "bus", "kind": "vehicle", "replaces": "bus", "facing": 180},
+                   {"id": "car_1", "kind": "vehicle", "replaces": "street", "start": [0, 0]},
+                   {"id": "car_2", "kind": "vehicle", "start": [0, 0]}],
+        "actions": [{"actor": "bus", "type": "wait"}, {"actor": "car_1", "type": "wait"}, {"actor": "car_2", "type": "wait"}],
+        "shots": [{"start": 0, "size": "wide", "subject": "intersection"}]})
+    out = repair(script, [road, bus], "Bus: moves slowly in the right lane, boxed in by bumper-to-bumper traffic.", 20)
+    by = {a.id: a for a in out.actors}
+    assert by["car_1"].replaces is None and by["bus"].size == [2.55, 3.2, 12.0]
+    spans = sorted((a.start[1] - (a.size or [0, 0, 4.5])[2] / 2, a.start[1] + (a.size or [0, 0, 4.5])[2] / 2) for a in by.values())
+    assert all(abs(a.start[0] - 4.95) < 0.01 for a in by.values())  # all in the bus's lane
+    assert all(q[0] - p[1] >= 0.79 for p, q in zip(spans, spans[1:]))  # bumper to bumper, never inside each other
+    assert {x.actor for x in out.actions if x.type == "drive_to"} == {"bus", "car_1", "car_2"}
+    assert not any(x.type == "wait" for x in out.actions)
+    assert out.validated({"street", "bus"}, {"intersection"}).shots[0].subject == "intersection"
+
+
+def test_a_view_placed_by_hand_survives_a_correction():
+    from app.api.routes.director import PlanRequest, _keep_hand_cameras
+    from app.models.director import Script
+
+    cam = {"position": [1, 2, 3], "target": [0, 1, 0], "fov": 40}
+    cur = Script.model_validate({"shots": [{"start": 0, "camera": cam}, {"start": 4}]})
+    new = Script.model_validate({"shots": [{"start": 0, "size": "wide"}, {"start": 4, "size": "close_up"}]})
+    req = PlanRequest(instructions="make shot 2 closer", current=cur, focus={"time": 5, "shot": 1})
+    out = _keep_hand_cameras(new, req)
+    assert out.shots[0].camera == {"position": [1.0, 2.0, 3.0], "target": [0.0, 1.0, 0.0], "fov": 40.0}
+    assert out.shots[1].camera is None

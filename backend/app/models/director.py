@@ -152,6 +152,18 @@ class ShotSpec(BaseModel):
     subject: str | None = None  # an actor id (None = the whole action)
     side: ShotSide = "audience"  # where the camera stands: the audience's side, or in front / left / right / behind the subject
     beat: str = ""  # what happens in this shot, in plain words
+    camera: dict | None = None  # a view the user placed by hand: {"position": [x,y,z], "target": [x,y,z], "fov": deg}
+
+    @field_validator("camera", mode="before")
+    @classmethod
+    def _camera(cls, v):
+        try:
+            pos = [float(x) for x in v["position"]][:3]
+            tgt = [float(x) for x in v["target"]][:3]
+            fov = float(v.get("fov") or 50)
+            return {"position": pos, "target": tgt, "fov": max(5.0, min(120.0, fov))} if len(pos) == 3 == len(tgt) else None
+        except (TypeError, KeyError, ValueError, AttributeError):
+            return None
 
     @field_validator("size", mode="before")
     @classmethod
@@ -201,8 +213,9 @@ class Script(BaseModel):
     video_prompt: str = ""  # what the final photoreal video shows (people's looks, mood, light)
     notes: list[str] = Field(default_factory=list)
 
-    def validated(self, object_ids: set[str]) -> "Script":
-        """Drop actions for unknown actors, and targets that don't exist (keeps the rest playable)."""
+    def validated(self, object_ids: set[str], places: set[str] | frozenset = frozenset()) -> "Script":
+        """Drop actions for unknown actors, and targets that don't exist (keeps the rest playable). Shots may also be
+        on `places` (named spots such as an intersection)."""
         ids = {a.id for a in self.actors}
         notes = list(self.notes)
         props = []
@@ -230,7 +243,8 @@ class Script(BaseModel):
         cam = self.camera
         if cam.subject and cam.subject not in ids:
             cam = cam.model_copy(update={"subject": None})
-        shots = sorted((s if not s.subject or s.subject in ids else s.model_copy(update={"subject": None})
+        # a shot can be on a cast member, or on a place (a scene object or a named spot such as an intersection)
+        shots = sorted((s if not s.subject or s.subject in ids or s.subject in object_ids or s.subject in places else s.model_copy(update={"subject": None})
                         for s in self.shots), key=lambda s: s.start)
         if shots and shots[0].start > 0:
             shots[0] = shots[0].model_copy(update={"start": 0.0})

@@ -4,7 +4,8 @@ import type { SceneRecord, SceneSpec } from '../types/scene';
 import type { Script, ShotSpec } from '../director/types';
 import type { Stage } from '../director/stage';
 import { recordFilm, type Recording } from '../director/record';
-import { shotWords, span } from '../director/shots';
+import { parseShotLine, shotWords, span } from '../director/shots';
+import { namedSpots } from '../three/street';
 import { api, errorText, wasStopped, type JobProgress, type Status } from '../services/api';
 
 /** Make a movie in four steps, one main button each (progressive disclosure: the expert settings stay folded away).
@@ -31,6 +32,8 @@ type Busy = null | 'story' | 'film' | 'fix' | 'movie';
 interface Pic { id: string; file: File; url: string; for: string }
 
 const LENGTHS = [10, 20, 30, 60];
+const VEHICLE_WORDS = /\b(car|bus|coach|truck|lorry|van|taxi|cab|tram|train|bike|bicycle|motorbike|motorcycle|scooter|boat|ship|tractor|ambulance|jeep|suv|pickup|minibus|trolley)\b/g;
+
 const STEP_NAMES = ['Place', 'Story', 'Blockout', 'Movie'];
 const clock = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
 
@@ -48,6 +51,9 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
   const [error, setError] = useState<string | null>(null);
   const [notes, setNotes] = useState<string[]>([]);
   const [fix, setFix] = useState('');
+  const [look, setLook] = useState(false);
+  const [editing, setEditing] = useState<number | null>(null);
+  const [editText, setEditText] = useState('');
   const [time, setTime] = useState(0);
   const [pics, setPics] = useState<Pic[]>([]);
   const [quality, setQuality] = useState<'fast' | 'better'>('better');
@@ -61,7 +67,25 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
   const placeUrl = useMemo(() => (placePicture ? URL.createObjectURL(placePicture) : null), [placePicture]);
   useEffect(() => () => { if (placeUrl) URL.revokeObjectURL(placeUrl); }, [placeUrl]);
   const models = status?.ollama.models ?? [];
-  const names = useMemo(() => new Map((script?.actors ?? []).map((a) => [a.id, a.name || a.id])), [script]);
+  const spots = useMemo(() => namedSpots(spec.objects), [spec]);
+  // what a shot can be on: the cast, named spots (an intersection) and the place's own things
+  const names = useMemo(() => new Map<string, string>([
+    ...spec.objects.map((o) => [o.id, o.label || o.id] as [string, string]),
+    ...spots.map((p) => [p.id, p.id.replace(/_/g, ' ')] as [string, string]),
+    ...(script?.actors ?? []).map((a) => [a.id, a.name || a.id] as [string, string]),
+  ]), [script, spots, spec]);
+  const subjects = useMemo(() => [
+    ...(script?.actors ?? []).map((a) => ({
+      id: a.id,
+      words: [a.id.toLowerCase().replace(/_/g, ' '), (a.name || '').toLowerCase(),
+        ...(a.kind === 'vehicle' ? (`${a.description} ${a.id}`.toLowerCase().match(VEHICLE_WORDS) ?? []) : [])].filter(Boolean),
+    })),
+    ...spots.map((p) => ({ id: p.id, words: [p.id.replace(/_/g, ' '), 'intersection', 'junction', 'crossroads', 'crossing', 'corner'] })),
+    ...spec.objects.map((o) => ({ id: o.id, words: [o.id.toLowerCase().replace(/_/g, ' '), (o.label || '').toLowerCase()].filter(Boolean) })),
+  ], [script, spots, spec]);
+  useEffect(() => {
+    stage.previewShot = !look;
+  }, [stage, look]);
 
   // a new place: start the film again from the story
   useEffect(() => {
@@ -145,9 +169,53 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
     }
   };
 
+  /** A shot changed by hand: used at once in the 3D view (no AI); the grey film is made again when asked. A shot
+   * the stage cut in parts (too long for one clip) changes in all its parts. */
+  const changeShot = (i: number, change: (s: ShotSpec) => ShotSpec, why: string) => {
+    const was = shots[i];
+    const same = (x: ShotSpec) => x.beat === was.beat && x.size === was.size && x.angle === was.angle && x.move === was.move && x.subject === was.subject;
+    let a = i, b = i;
+    while (a > 0 && same(shots[a - 1])) a--;
+    while (b + 1 < shots.length && same(shots[b + 1])) b++;
+    const list = shots.map((x, k) => (k >= a && k <= b ? { ...change(x), start: x.start, end: x.end } : x));
+    stage.setShots(list);
+    setShots(list);
+    const next = { ...script!, shots: list };
+    setScript(next);
+    if (record?.id) api.directorSaveScript(record.id, next).catch(() => undefined);
+    setFilm(null);
+    setNotes((n) => [`${why} Press "Film the blockout again" when you are happy with it.`, ...n.filter((x) => !x.includes('Film the blockout again'))]);
+  };
+
+  /** Keep the view found by looking around as this shot's camera. */
+  const keepView = () => {
+    const pose = sceneRef.current?.viewPose();
+    if (!pose || shotNow < 0) return;
+    changeShot(shotNow, (x) => ({ ...x, camera: pose, move: x.move === 'static' || x.move === 'pan' ? x.move : 'static' }),
+      `Shot ${shotNow + 1} now uses the view you chose.`);
+    setLook(false);
+  };
+
+  /** A typed shot line ("0–4 s extreme wide shot, high angle, 18 mm, still camera, on the intersection") is applied
+   * exactly as written. Returns false when the words are not a shot line (then the AI reads them). */
+  const typedShot = (words: string, at: number | null) => {
+    if (!shots.length) return false;
+    const n = words.match(/\bshot\s*(\d+)/i);
+    const i = n ? Math.min(shots.length - 1, Math.max(0, Number(n[1]) - 1)) : at != null ? stage.shotAt(at) : shotNow;
+    if (i < 0) return false;
+    const parsed = parseShotLine(words, shots[i], subjects);
+    if (!parsed) return false;
+    changeShot(i, (x) => ({ ...parsed, start: x.start, end: x.end }), `Shot ${i + 1} changed as you typed it.`);
+    return true;
+  };
+
   /** Story in plain words (or a typed correction, at the paused moment) -> the AI's script and shot list. */
   const direct = async (words: string, correction: boolean) => {
     if (!words.trim()) return;
+    if (correction && typedShot(words, video.current && film ? video.current.currentTime : stage.time)) {
+      setFix('');
+      return;
+    }
     const r = start();
     setBusy(correction ? 'fix' : 'story');
     setPct(null);
@@ -319,6 +387,16 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
               <span className="muted">{clock(time)} / {clock(stage.duration)}</span>
             </div>
           )}
+          <div className="viewmode" role="group" aria-label="What the big view shows">
+            <button className={!look ? 'on' : ''} onClick={() => setLook(false)}>Camera view</button>
+            <button className={look ? 'on' : ''} onClick={() => { video.current?.pause(); setLook(true); }}>Look around the stage</button>
+          </div>
+          {look && (
+            <p className="hint">
+              Drag to turn, scroll to zoom, right-drag to slide.{' '}
+              {shotNow >= 0 && <button className="primary small" onClick={keepView}>Use this view for shot {shotNow + 1}</button>}
+            </p>
+          )}
           {shots.length > 0 && (
             <div className="shot-strip" title="The shots: click one to jump to it">
               {shots.map((s, i) => (
@@ -330,7 +408,7 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
             </div>
           )}
           {shotNow >= 0 && shots[shotNow] && (
-            <p className="shot-now"><b>Shot {shotNow + 1}</b> · {span(shots[shotNow])} · {shotWords(shots[shotNow], names)}{shots[shotNow].beat ? `. ${shots[shotNow].beat}` : ''}</p>
+            <p className="shot-now"><b>Shot {shotNow + 1}</b> · {span(shots[shotNow])} · {shots[shotNow].camera ? 'your own camera view' : shotWords(shots[shotNow], names)}{shots[shotNow].beat ? `. ${shots[shotNow].beat}` : ''}</p>
           )}
           <div className="fix">
             <label htmlFor="fix">Change something at {clock(time)}{shotNow >= 0 ? ` (shot ${shotNow + 1})` : ''}:</label>
@@ -344,7 +422,25 @@ export default function MovieMaker({ status, spec, record, stage, sceneRef, plac
             <summary>Shot list ({shots.length} shots, written by the AI)</summary>
             <ol className="shot-list">
               {shots.map((s, i) => (
-                <li key={i}><button className="linklike" onClick={() => seek(s.start + 0.01)}>{span(s)}</button> {shotWords(s, names)}.{s.beat ? ` ${s.beat}` : ''}</li>
+                <li key={i}>
+                  <button className="linklike" onClick={() => seek(s.start + 0.01)}>{span(s)}</button>{' '}
+                  {editing === i ? (
+                    <span className="shot-edit">
+                      <textarea rows={2} value={editText} onChange={(e) => setEditText(e.target.value)} />
+                      <button className="primary small" onClick={() => {
+                        const words = editText;
+                        setEditing(null);
+                        if (!typedShot(`shot ${i + 1}: ${words}`, null)) void direct(`Shot ${i + 1}: ${words}`, true);
+                      }}>Use it</button>
+                      <button className="small" onClick={() => setEditing(null)}>Cancel</button>
+                    </span>
+                  ) : (
+                    <>
+                      {s.camera ? 'your own camera view' : shotWords(s, names)}.{s.beat ? ` ${s.beat}` : ''}{' '}
+                      <button className="linklike" disabled={!!busy} onClick={() => { setEditing(i); setEditText(`${shotWords(s, names)}.${s.beat ? ` ${s.beat}` : ''}`); }}>edit</button>
+                    </>
+                  )}
+                </li>
               ))}
             </ol>
           </details>

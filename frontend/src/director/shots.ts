@@ -29,6 +29,48 @@ export function shotWords(s: ShotSpec, names: Map<string, string>): string {
   return bits.join(', ');
 }
 
+/** A shot line as the user typed it (the shot list's own words, edited): "0–4 s extreme wide shot, high angle,
+ * 18 mm, still camera, on the intersection. What happens." Only what the line says is changed. `subjects` maps
+ * words to ids (cast and places). Returns null when the text isn't a shot line. */
+export function parseShotLine(text: string, shot: ShotSpec, subjects: { id: string; words: string[] }[]): ShotSpec | null {
+  const t = text.trim().replace(/^shot\s*\d+\s*[:.\-–]?\s*/i, '');
+  const lower = t.toLowerCase();
+  const out: ShotSpec = { ...shot };
+  let hits = 0;
+  const size = ([['extreme wide', 'extreme_wide'], ['extreme close', 'extreme_close_up'], ['close-up', 'close_up'], ['close up', 'close_up'],
+    ['closeup', 'close_up'], ['medium', 'medium'], ['full shot', 'full'], ['wide', 'wide']] as const).find(([w]) => lower.includes(w));
+  if (size) { out.size = size[1]; hits++; }
+  const angle = ([['high angle', 'high'], ['low angle', 'low'], ['eye level', 'eye'], ['eye-level', 'eye'], ['overhead', 'overhead'],
+    ["bird's", 'overhead'], ['top down', 'overhead'], ['ground level', 'ground']] as const).find(([w]) => lower.includes(w));
+  if (angle) { out.angle = angle[1]; hits++; }
+  const mm = lower.match(/(\d{2,3})\s*mm\b/);
+  if (mm) { out.lens = Math.max(10, Math.min(300, Number(mm[1]))); hits++; }
+  const move = (Object.entries(MOVE_WORDS) as [ShotSpec['move'], string][]).find(([, w]) => lower.includes(w))
+    ?? ([['still', 'static'], ['static', 'static'], ['pan', 'pan'], ['tracking', 'track'], ['alongside', 'track'], ['follow', 'follow'],
+      ['dolly in', 'dolly_in'], ['push', 'dolly_in'], ['pull', 'dolly_out'], ['crane', 'crane_up'], ['rises', 'crane_up'],
+      ['circle', 'orbit'], ['orbit', 'orbit'], ['handheld', 'handheld']] as const).find(([w]) => lower.includes(w))?.slice().reverse() as [ShotSpec['move'], string] | undefined;
+  if (move) { out.move = move[0]; hits++; }
+  const on = t.match(/\bon\s+(?:the\s+)?([^,.]+?)(?:\s+(?:showing|with|where|as|while)\b|[,.]|$)/i);
+  if (on) {
+    const want = on[1].toLowerCase().replace(/_/g, ' ').trim();
+    // the closest name wins: "bus stop" is the bus stop, not the bus
+    const fit = (w: string) => !w ? 0 : want === w ? 1000 : w.includes(want) && want.length >= 3 ? 500 + want.length
+      : want.endsWith(` ${w}`) || (w.length >= 3 && want.includes(w)) ? w.length : 0;
+    let found: { id: string; words: string[] } | undefined;
+    let best = 0;
+    for (const x of subjects) {
+      const f = Math.max(...x.words.map(fit));
+      if (f > best) { best = f; found = x; }
+    }
+    if (found) { out.subject = found.id; hits++; }
+  }
+  if (hits < 2) return null; // not a shot line: let the AI read it
+  out.camera = null; // the words describe the camera now
+  const dot = t.search(/\.\s+\S/);
+  if (dot > 0) out.beat = t.slice(dot + 1).trim();
+  return out;
+}
+
 const fmt = (t: number) => (Math.abs(t - Math.round(t)) < 0.05 ? `${Math.round(t)}` : t.toFixed(1));
 /** "0–3 s" */
 export const span = (s: ShotSpec) => `${fmt(s.start)}–${fmt(s.end ?? s.start)} s`;
@@ -46,7 +88,9 @@ export function resolveShots(script: Script, plan: Plan): ShotSpec[] {
     const gaps = starts.slice(1).map((t, i) => t - starts[i]).filter((g) => g > 0).sort((a, b) => a - b);
     const typical = gaps.length ? gaps[Math.floor(gaps.length / 2)] : D;
     const guessedEnd = Math.max(starts[starts.length - 1] + typical, 1);
-    const k = D / guessedEnd;
+    const lastEnd = raw[raw.length - 1].end;
+    // shots already timed to this film (changed by hand, or kept from a correction) stay as they are
+    const k = lastEnd != null && Math.abs(lastEnd - D) < 0.5 ? 1 : D / guessedEnd;
     shots = raw.map((s, i) => ({ ...s, start: i === 0 ? 0 : Math.min(D, s.start * k) }));
   }
   // ends, then merge shots shorter than MIN_SHOT_S into the one before
@@ -116,6 +160,8 @@ export interface ShotContext {
   /** How tall the subject is, and for vehicles how long. */
   sizeOf: (id: string | null) => { h: number; len: number; vehicle: boolean };
   facing: (id: string, t: number) => number;
+  /** A place a shot can be on (a scene object or a named spot such as an intersection): where and how big. */
+  place: (id: string) => { pos: THREE.Vector3; h: number; len: number } | null;
   /** Distance from `from` towards `to` before the first solid thing (Infinity = clear). */
   clear: (from: THREE.Vector3, to: THREE.Vector3) => number;
   /** The scene camera (the audience's side of the stage). */
@@ -148,13 +194,45 @@ export class ShotCamera {
   private cache = new Map<number, Setup>();
   constructor(private shots: ShotSpec[], private ctx: ShotContext) {}
 
+  private subjects = new Map<number, string | null>();
+
+  /** Who the shot is on. A close shot with no subject (or a subject that isn't on the stage) is on whoever moves
+   * the most during it, people first: a medium shot of "everyone" is a shot of empty road between them. */
+  private subjectOf(i: number): string | null {
+    if (this.subjects.has(i)) return this.subjects.get(i)!;
+    const s = this.shots[i];
+    const { plan } = this.ctx;
+    let id: string | null = s.subject && plan.tracks.has(s.subject) ? s.subject : null;
+    if (!id && !(s.subject && this.ctx.place(s.subject)) && !['extreme_wide', 'wide'].includes(s.size) && plan.tracks.size) {
+      const t0 = s.start, t1 = s.end ?? plan.duration;
+      let best = -1;
+      for (const k of plan.tracks.keys()) {
+        let d = 0;
+        let prev = this.ctx.where(k, t0);
+        for (let j = 1; j <= 6; j++) {
+          const p = this.ctx.where(k, t0 + ((t1 - t0) * j) / 6);
+          d += p.distanceTo(prev);
+          prev = p;
+        }
+        const score = d + (plan.vehicles.has(k) ? 0 : 1000); // people first
+        if (score > best) {
+          best = score;
+          id = k;
+        }
+      }
+    }
+    this.subjects.set(i, id);
+    return id;
+  }
+
   private setup(i: number): Setup {
     const hit = this.cache.get(i);
     if (hit) return hit;
     const s = this.shots[i];
     const { ctx } = this;
     const t0 = s.start, t1 = s.end ?? ctx.plan.duration;
-    const subj = s.subject && ctx.plan.tracks.has(s.subject) ? s.subject : null;
+    const subj = this.subjectOf(i);
+    const place = !subj && s.subject ? ctx.place(s.subject) : null;
     const ids = subj ? [subj] : [...ctx.plan.tracks.keys()];
     // where the subject goes during the shot
     const box = new THREE.Box3();
@@ -162,12 +240,16 @@ export class ShotCamera {
       const t = t0 + ((t1 - t0) * k) / 6;
       for (const id of ids) box.expandByPoint(ctx.where(id, t));
     }
-    const centre = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
+    let centre = box.isEmpty() ? new THREE.Vector3() : box.getCenter(new THREE.Vector3());
     const a = ctx.where(subj, t0), b = ctx.where(subj, t1);
-    const travel = new THREE.Vector3(b.x - a.x, 0, b.z - a.z);
-    const sz = ctx.sizeOf(subj);
+    const travel = place ? new THREE.Vector3() : new THREE.Vector3(b.x - a.x, 0, b.z - a.z);
+    const sz = place ? { h: place.h, len: place.len, vehicle: true } : ctx.sizeOf(subj);
     const big = sz.vehicle ? Math.max(sz.h, sz.len * 0.45) : sz.h;
-    const spread = box.isEmpty() ? 0 : Math.max(box.max.x - box.min.x, box.max.z - box.min.z);
+    let spread = box.isEmpty() ? 0 : Math.max(box.max.x - box.min.x, box.max.z - box.min.z);
+    if (place) {
+      centre = place.pos.clone();
+      spread = place.len;
+    }
     const moving = s.move !== 'static';
     // the picture height the shot frames, in metres at the subject
     const frameH: Record<ShotSize, number> = {
@@ -239,8 +321,19 @@ export class ShotCamera {
     const t0 = s.start, t1 = s.end ?? ctx.plan.duration;
     const k = Math.max(0, Math.min(1, (t - t0) / Math.max(0.01, t1 - t0)));
     const e = smooth(k);
-    const subj = s.subject && ctx.plan.tracks.has(s.subject) ? s.subject : null;
-    const now = ctx.where(subj, t);
+    if (s.camera) {
+      // placed by hand: exactly there; a turning camera keeps its subject in view
+      const position = new THREE.Vector3(...s.camera.position);
+      let target = new THREE.Vector3(...s.camera.target);
+      const who = s.subject && ctx.plan.tracks.has(s.subject) ? s.subject : null;
+      if (who && (s.move === 'pan' || s.move === 'handheld')) {
+        const p = ctx.where(who, t);
+        target = new THREE.Vector3(p.x, p.y + ctx.sizeOf(who).h * 0.6, p.z);
+      }
+      return { position, target, fov: s.camera.fov, shot: i };
+    }
+    const subj = this.subjectOf(i);
+    const now = st.travel.lengthSq() === 0 && !subj ? st.centre.clone() : ctx.where(subj, t);
     const follow = new THREE.Vector3(now.x, now.y + st.lookY, now.z);
     const fixed = new THREE.Vector3(st.centre.x, st.centre.y + st.lookY, st.centre.z);
     let dist = st.dist, elev = st.elev, dir = st.dir.clone();

@@ -5,7 +5,7 @@ import json
 import math
 
 from app.models.director import ACTION_TYPES, MAX_SHOT_S
-from app.services.street_layout import lanes_for_director
+from app.services.street_layout import lanes_for_director, spots
 
 ACTION_HELP = {
     "walk_to": "walk to a target object/actor or an 'at' floor point (stops next to it, facing it)",
@@ -42,8 +42,8 @@ SHOT_HELP = (
     "beginning, first one 0), size, angle ('eye'; 'high' looks down and makes things small; 'low' looks up and makes "
     "them big and heroic; 'overhead'; 'ground'), lens in mm (optional: 18-24 wide, 35-50 normal, 85-135 tight), "
     "move ('static', 'pan' turns to follow, 'track' moves alongside, 'follow' behind, 'dolly_in' / 'dolly_out', "
-    "'crane_up' / 'crane_down', 'orbit', 'handheld' for tension), subject (the actor id it is about, or null for "
-    "everyone), side ('audience' = from the usual camera side, or 'front' / 'left' / 'right' / 'behind' the subject) "
+    "'crane_up' / 'crane_down', 'orbit', 'handheld' for tension), subject (the actor id it is about, or the id of a "
+    "scene object or place to show, or null for everyone), side ('audience' = from the usual camera side, or 'front' / 'left' / 'right' / 'behind' the subject) "
     "and beat (one plain sentence on what happens in that shot). Time the shots to the actions: a walk takes about "
     "1 s per metre, a run 1 s per 3 m, a car 1 s per 8-10 m."
 )
@@ -130,6 +130,7 @@ def director_messages(instructions: str, objects: list[dict], floor: dict, camer
     user = {
         "directions": instructions.strip(),
         "scene_objects": things,
+        "places": spots(objects),
         "floor_area": floor,
         "camera": camera,
     }

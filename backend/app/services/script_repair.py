@@ -14,6 +14,7 @@ import statistics
 
 from app.models.director import VEHICLE_WORDS, Action, Actor, Script, ShotSpec, _vehicle_words
 from app.services import street_layout as streets
+from app.services.street_layout import GAP
 
 DRIVE = 9.0  # m/s, as frontend/src/director/motion.ts
 VPACE = {"slow": 0.25, "normal": 1.0, "fast": 1.6}
@@ -63,6 +64,9 @@ def shot_subjects(script: Script) -> Script:
         keys = {a.id.lower().replace("_", " ")} | ({a.name.lower()} if a.name.strip() else set())
         if any(re.search(rf"\b{re.escape(k)}\b", b) for k in keys if len(k) > 1):
             return True
+        # one-letter ids are names only as capitals on their own ("Runner A"), never the word "a"
+        if len(a.id) == 1 and re.search(rf"(?<![\w'])({re.escape(a.id.upper())})(?![\w'])", beat):
+            return True
         return a.kind == "vehicle" and bool(_words(a) & _vehicle_words(b))
 
     out = []
@@ -105,38 +109,97 @@ def _facing(rot_y_deg: float) -> float:
     return (180.0 - rot_y_deg) % 360.0
 
 
-def _on_lane(objects: list[dict], x: float, z: float):
+def _on_lane(objects: list[dict], x: float, z: float, loose: bool = False):
+    """(road, lane, position along the road) for a point in a lane; loose: anywhere on a road's carriageway."""
     for r in (o for o in objects if o.get("kind") == "road"):
         lx, lz = streets.to_local(r, x, z)
         if abs(lx) <= r["size"][0] / 2 and abs(lz) <= r["size"][2] / 2:
             lay = streets.layout(r)
             lane = min(lay["lanes"], key=lambda l: abs(l["x"] - lx))
-            if abs(lane["x"] - lx) < 1.6:
+            if abs(lane["x"] - lx) < 1.6 or (loose and abs(lx) <= lay["half"]):
                 return r, lane, lz
     return None
 
 
+CAR = [1.85, 1.5, 4.5]
+
+
+def _is_vehicle_obj(o: dict | None) -> bool:
+    return bool(o) and (o.get("kind") == "vehicle" or bool(_vehicle_words(f"{o.get('label') or ''} {o.get('id') or ''}".lower())))
+
+
+def _length(a: Actor) -> float:
+    return float(max((a.size or CAR)[0], (a.size or CAR)[2]))
+
+
 def move_vehicles(script: Script, objects: list[dict], text: str, seconds: float) -> Script:
-    """Vehicles the user's words say move (in the place or in the story) but that have no action get one: along
-    their lane if they are on a road, else straight ahead, at the pace the words give (crawling traffic is slow).
-    Other vehicles queued in the same lane move with them, so nothing drives through anything."""
+    """Vehicles the user's words say move (in the place or in the story) but that only wait get a drive: along their
+    lane if they are on a road, else straight ahead, at the pace the words give (crawling traffic is slow). Cast
+    vehicles the model dropped anywhere go into the nearest lane, behind what is already there. Whatever is queued
+    in a mover's lane moves with it, so nothing drives through anything."""
     by_id = {str(o.get("id")): o for o in objects}
-    acting = {x.actor for x in script.actions}
     actors = list(script.actors)
-    actions = list(script.actions)
-    taken = {a.replaces for a in actors if a.replaces}
     notes = list(script.notes)
     sents = _sentences(text)
+    idle = {a.id for a in actors if a.kind == "vehicle"} - {x.actor for x in script.actions if x.type != "wait"}
+    # waiting is all an idle vehicle does: those waits go if it gets a drive
+    actions = list(script.actions)
 
-    # a vehicle standing in for a scene object faces the way that object does
+    # a vehicle stands in for a vehicle (never a road or a shelter), and faces the way it does
     for i, a in enumerate(actors):
-        o = by_id.get(a.replaces or "")
-        if a.kind == "vehicle" and o is not None:
-            actors[i] = a.model_copy(update={"facing": _facing(float((o.get("rotation") or [0, 0, 0])[1] or 0)),
-                                             "start": [float(o["position"][0]), float(o["position"][2])]})
+        if a.kind != "vehicle" or not a.replaces:
+            continue
+        o = by_id.get(a.replaces)
+        if not _is_vehicle_obj(o):
+            actors[i] = a.model_copy(update={"replaces": None})
+            continue
+        w, h, l = (float(v) for v in (o.get("size") or CAR))
+        actors[i] = a.model_copy(update={"facing": _facing(float((o.get("rotation") or [0, 0, 0])[1] or 0)),
+                                         "start": [float(o["position"][0]), float(o["position"][2])],
+                                         "size": [min(w, l), h, max(w, l)]})
 
-    for a in list(actors):
-        if a.kind != "vehicle" or a.id in acting:
+    # cast vehicles put down anywhere on a road: into the nearest traffic lane, queued behind what is there
+    def lane_spans(r: dict, x: float, skip: str) -> list[tuple[float, float]]:
+        out = []
+        for o in objects:
+            if not _is_vehicle_obj(o) or str(o.get("id")) == skip:
+                continue
+            hit = _on_lane(objects, o["position"][0], o["position"][2])
+            if hit and hit[0] is r and abs(hit[1]["x"] - x) < 0.01:
+                half = max(o["size"][0], o["size"][2]) / 2
+                out.append((hit[2] - half, hit[2] + half))
+        for b in actors:
+            if b.kind == "vehicle" and b.id != skip and not b.replaces:
+                hit = _on_lane(objects, b.start[0], b.start[1])
+                if hit and hit[0] is r and abs(hit[1]["x"] - x) < 0.01:
+                    out.append((hit[2] - _length(b) / 2, hit[2] + _length(b) / 2))
+        return out
+
+    for i, a in enumerate(actors):
+        if a.kind != "vehicle" or a.replaces:
+            continue
+        hit = _on_lane(objects, a.start[0], a.start[1], loose=True)
+        if not hit:
+            continue
+        r, _ln, lz = hit
+        lay = streets.layout(r)
+        lx = streets.to_local(r, a.start[0], a.start[1])[0]
+        ln = min((l for l in lay["lanes"] if not l["parked"]), key=lambda l: abs(l["x"] - lx))
+        half = _length(a) / 2
+        taken_spans = lane_spans(r, ln["x"], a.id)
+        for _ in range(40):  # step back against the traffic until there is room
+            if all(lz + half + GAP <= s0 or lz - half - GAP >= s1 for s0, s1 in taken_spans):
+                break
+            lz -= ln["dir"] * (half + 1.0)
+        x, z = streets.to_world(r, ln["x"], lz)
+        yaw = math.degrees(streets._rot(r)) + (0 if ln["dir"] > 0 else 180)
+        actors[i] = a.model_copy(update={"start": [round(x, 2), round(z, 2)], "facing": _facing(yaw)})
+
+    by_actor = {a.id: a for a in actors}
+    taken = {a.replaces for a in actors if a.replaces}
+    movers: list[tuple[Actor, str, float, float, float, tuple | None]] = []
+    for a in actors:
+        if a.kind != "vehicle" or a.id not in idle:
             continue
         words = _words(a)
         said = [s for s in sents if words & _vehicle_words(s.lower()) and _MOVES.search(s)]
@@ -144,61 +207,84 @@ def move_vehicles(script: Script, objects: list[dict], text: str, seconds: float
             continue
         joined = " ".join(said)
         speed = "slow" if _SLOW.search(joined) else "fast" if _FAST.search(joined) else "normal"
-        v = DRIVE * VPACE[speed]
-        x, z = a.start
+        dist = DRIVE * VPACE[speed] * max(3.0, seconds - 2.0)
         heading = math.radians(a.facing)
         dx, dz = math.sin(heading), -math.cos(heading)
-        dist = v * max(3.0, seconds - 2.0)
-        lane = _on_lane(objects, x, z)
+        lane = _on_lane(objects, a.start[0], a.start[1])
         if lane:
             r, ln, lz = lane
-            room = r["size"][2] / 2 - 2.0 - lz * ln["dir"]
-            dist = max(0.0, min(dist, room))
-            ex, ez = streets.to_world(r, ln["x"], lz + ln["dir"] * dist)
+            dist = max(0.0, min(dist, r["size"][2] / 2 - 2.0 - lz * ln["dir"]))
+            ex, ez = streets.to_world(r, ln["x"], lz + ln["dir"])
             fx, fz = streets.to_world(r, ln["x"], lz)
             dx, dz = ex - fx, ez - fz
-            n = math.hypot(dx, dz) or 1
-            dx, dz = dx / n, dz / n
         if dist < 0.5:
             continue
-        actions.append(Action(actor=a.id, type="drive_to", at=[round(x + dx * dist, 2), round(z + dz * dist, 2)],
-                              start=0.0, speed=speed))
-        acting.add(a.id)
-        how = {"slow": " slowly", "fast": " fast"}.get(speed, "")
-        notes.append(f"'{a.id}' had no move, so it now drives{how}, as your words say.")
+        movers.append((a, speed, dist, dx, dz, lane))
 
-        # the queue it is in moves with it
+    def drive(actor_id: str, x: float, z: float, speed: str, dist: float, dx: float, dz: float):
+        nonlocal actions
+        actions = [x_ for x_ in actions if not (x_.actor == actor_id and x_.type == "wait")]
+        actions.append(Action(actor=actor_id, type="drive_to", at=[round(x + dx * dist, 2), round(z + dz * dist, 2)],
+                              start=0.0, speed=speed))
+        idle.discard(actor_id)
+
+    for a, speed, dist, dx, dz, lane in movers:
+        drive(a.id, a.start[0], a.start[1], speed, dist, dx, dz)
+        if lane and speed == "slow":
+            # boxed in by traffic: cast traffic that only waits queues in its lane, ahead and behind, bumper to bumper
+            r, ln, lz = lane
+            ahead = behind = _length(a) / 2
+            k = 0
+            for b in list(by_actor.values()):
+                if b.kind != "vehicle" or b.id not in idle or b.replaces or b.id == a.id:
+                    continue
+                if _PARKED.search(f"{b.id} {b.description}".replace("_", " ")):
+                    continue
+                half = _length(b) / 2
+                if k % 2 == 0:
+                    pos = lz + ln["dir"] * (ahead + GAP + half)
+                    ahead += GAP + 2 * half
+                else:
+                    pos = lz - ln["dir"] * (behind + GAP + half)
+                    behind += GAP + 2 * half
+                k += 1
+                x, z = streets.to_world(r, ln["x"], pos)
+                yaw = math.degrees(streets._rot(r)) + (0 if ln["dir"] > 0 else 180)
+                b = b.model_copy(update={"start": [round(x, 2), round(z, 2)], "facing": _facing(yaw)})
+                by_actor[b.id] = b
+                actors = [b if x_.id == b.id else x_ for x_ in actors]
+        how = {"slow": " slowly", "fast": " fast"}.get(speed, "")
+        notes.append(f"'{a.id}' only waited, so it now drives{how}, as your words say.")
         if not lane:
             continue
-        r, ln, lz = lane
+        r, ln, _lz = lane
+        # the queue it is in moves with it: cast vehicles that only wait, and the place's own vehicles
+        for b in list(by_actor.values()):
+            if b.kind == "vehicle" and b.id in idle:
+                hit = _on_lane(objects, b.start[0], b.start[1])
+                if hit and hit[0] is r and abs(hit[1]["x"] - ln["x"]) < 0.01:
+                    drive(b.id, b.start[0], b.start[1], speed, dist, dx, dz)
         for o in objects:
             oid = str(o.get("id"))
-            if oid in taken or oid == a.replaces or o.get("kind") == "road":
-                continue
-            if not (o.get("kind") == "vehicle" or _vehicle_words(f"{o.get('label') or ''} {oid}".lower())):
+            if oid in taken or not _is_vehicle_obj(o) or int(o.get("repeat_count") or 1) > 1:
                 continue
             if _PARKED.search(f"{o.get('label') or ''} {oid}".replace("_", " ")):
                 continue
             hit = _on_lane(objects, o["position"][0], o["position"][2])
             if not hit or hit[0] is not r or abs(hit[1]["x"] - ln["x"]) > 0.01:
                 continue
-            if int(o.get("repeat_count") or 1) > 1:
-                continue  # a row drawn as one object cannot be moved car by car
             cid = re.sub(r"[^a-z0-9_]", "_", oid.lower())[:24] or f"car_{len(actors)}"
             while any(x.id == cid for x in actors):
                 cid = (cid[:20] + f"_{len(actors)}")[:24]
-            size = [float(s) for s in (o.get("size") or [1.85, 1.5, 4.5])]
+            size = [float(v) for v in (o.get("size") or CAR)]
             actors.append(Actor(id=cid, name="", kind="vehicle", replaces=oid,
                                 description=o.get("label") or "a car in the traffic",
                                 size=[min(size[0], size[2]), size[1], max(size[0], size[2])],
                                 start=[float(o["position"][0]), float(o["position"][2])],
                                 facing=_facing(float((o.get("rotation") or [0, 0, 0])[1] or 0))))
             taken.add(oid)
-            ox, oz = float(o["position"][0]), float(o["position"][2])
-            actions.append(Action(actor=cid, type="drive_to", at=[round(ox + dx * dist, 2), round(oz + dz * dist, 2)],
-                                  start=0.0, speed=speed))
-            acting.add(cid)
-    if len(actions) == len(script.actions) and actors == script.actors:
+            drive(cid, float(o["position"][0]), float(o["position"][2]), speed, dist, dx, dz)
+    if actions == script.actions and actors == script.actors:
         return script
     return script.model_copy(update={"actors": actors[:16], "actions": actions, "notes": notes})
 
