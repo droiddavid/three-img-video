@@ -33,6 +33,7 @@ router = APIRouter(prefix="/director", tags=["director"])
 
 _ID = re.compile(r"^[a-z0-9_]{4,40}$")
 KINDS = ("beauty", "grey", "depth", "pose")
+STILLS = ("set", "setdepth")  # one frame of the set with the actors hidden: the source of the "place" picture
 
 
 class PlanRequest(BaseModel):
@@ -137,7 +138,7 @@ def _rec_dir(rec_id: str):
 async def new_recording(script: str = Form("{}"), fps: int = Form(24), width: int = Form(0), height: int = Form(0)):
     rec_id = new_name("rec", "").lower()
     d = settings.director_dir / rec_id
-    for k in KINDS:
+    for k in KINDS + STILLS:
         (d / "frames" / k).mkdir(parents=True, exist_ok=True)
     (d / "meta.json").write_text(json.dumps({"fps": fps, "width": width, "height": height, "script": json.loads(script or "{}")}))
     return {"id": rec_id}
@@ -146,8 +147,8 @@ async def new_recording(script: str = Form("{}"), fps: int = Form(24), width: in
 @router.post("/recordings/{rec_id}/frames")
 async def add_frames(rec_id: str, kind: str = Form(...), first: int = Form(...), frames: list[UploadFile] = File(...)):
     d = _rec_dir(rec_id)
-    if kind not in KINDS:
-        raise HTTPException(400, f"kind must be one of {KINDS}")
+    if kind not in KINDS + STILLS:
+        raise HTTPException(400, f"kind must be one of {KINDS + STILLS}")
     for i, f in enumerate(frames):
         (d / "frames" / kind / f"{first + i + 1:05d}.jpg").write_bytes(await f.read())
     return {"stored": len(frames)}
@@ -176,10 +177,13 @@ async def finish_recording(rec_id: str):
 
 # --------------------------------------------------------------------------------------------- final video
 
-def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | None = None) -> str:
+def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | None = None,
+                 looks: dict[str, str] | None = None) -> str:
     """The video prompt in sections, as the guide workflow wants it: who is who in the guide (and which reference
     picture shows them), follow its motion, camera and timing but not its look, then the scene.
-    pictures[i] = {"for": actor id | object/prop id | "setting", "label": ...} is <Picture i+1>."""
+    pictures[i] = {"for": actor id | object/prop id | "setting", "label": ...} is <Picture i+1>.
+    looks[actor id] = how the person in that actor's picture looks (read from the picture), so text and picture agree."""
+    looks = looks or {}
     actors = script.get("actors") or []
     pictures = pictures or []
     pic_of: dict[str, list[int]] = {}
@@ -194,12 +198,14 @@ def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | 
         desc = (a.get("description") or "a person").strip().rstrip(".")
         name = a.get("name") or a.get("id") or f"person {i + 1}"
         seen = tags(str(a.get("id")))
-        looks = (f" {seen} is {name}'s character sheet: copy their face, hair, body and clothes exactly"
-                 if seen else f" {desc}")
+        look = looks.get(str(a.get("id")), "").strip().rstrip(".")
+        looks_txt = (f" {seen} is {name}'s character sheet" + (f": {look}" if look else "")
+                     + f". {name} must have exactly the face, skin tone, hair, body and clothes of {seen}"
+                     if seen else f" {desc}")
         if control == "grey":
-            who.append(f"The {GUIDE_COLOURS[i % len(GUIDE_COLOURS)]} figure in the guide video is {name}.{looks}.")
+            who.append(f"The {GUIDE_COLOURS[i % len(GUIDE_COLOURS)]} figure in the guide video is {name}.{looks_txt}.")
         else:
-            who.append(f"{name}:{looks}.")
+            who.append(f"{name}:{looks_txt}.")
     actor_ids = {str(a.get("id")) for a in actors}
     things = []
     for key, nums in pic_of.items():
@@ -208,7 +214,8 @@ def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | 
         label = next((r.get("label") for r in pictures if str(r.get("for")) == key and r.get("label")), key)
         t = " and ".join(f"<Picture {n}>" for n in nums)
         if key == "setting":
-            things.append(f"{t} shows the place: use its look, materials, colours and light for the whole scene.")
+            things.append(f"{t} shows the empty place: use its look, materials, colours and light for the whole scene "
+                          "(the people come only from the character sheets).")
         else:
             things.append(f"{t} shows the {str(label).replace('_', ' ')}: it must look exactly like that.")
     n = len(actors)
@@ -252,7 +259,7 @@ async def _auto_pictures(svc: ComfyUIService, d, meta: dict, scene: str, picture
     for a in script.get("actors") or []:
         if str(a.get("id")) not in have:
             todo.append(("actor", a))
-    if "setting" not in have and _first_frame(d, "beauty"):
+    if "setting" not in have and (_first_frame(d, "set") or _first_frame(d, "beauty")):
         todo.append(("setting", {}))
     todo = todo[:max(0, room)]
     if not todo:
@@ -277,7 +284,9 @@ async def _auto_pictures(svc: ComfyUIService, d, meta: dict, scene: str, picture
         else:
             jobs.set_progress(job, started, phase="working", pct=pct,
                               step=f"making a photo of the place ({n}/{len(todo)})")
-            frame, depth = _first_frame(d, "beauty"), _first_frame(d, "depth")
+            empty = _first_frame(d, "set")  # the set with the actors hidden (older recordings: first frame)
+            frame = empty or _first_frame(d, "beauty")
+            depth = _first_frame(d, "setdepth") if empty else _first_frame(d, "depth")
             controlnets = await svc.combo("ControlNetLoader", "control_net_name") if depth else []
             pair = auto_refs.pick_depth_controlnet(controlnets, checkpoints)
             ck = pair[1] if pair else auto_refs.pick_checkpoint(checkpoints)
@@ -285,7 +294,7 @@ async def _auto_pictures(svc: ComfyUIService, d, meta: dict, scene: str, picture
             depth_name = await svc.upload_image(depth) if pair else None
             fam = model_family(ck)
             wf = photoreal_workflow(
-                checkpoint=ck, image_name=image, prompt=auto_refs.place_prompt(scene, script),
+                checkpoint=ck, image_name=image, prompt=auto_refs.place_prompt(scene),
                 negative=auto_refs.PLACE_NEGATIVE, denoise=0.75 if pair else 0.55, steps=30,
                 cfg=6.0 if fam != "sd15" else 7.0, megapixels=0.5 if fam == "sd15" else 1.0,
                 controlnet=pair[0] if pair else None, control_image_name=depth_name, control_strength=0.8)
@@ -297,6 +306,39 @@ async def _auto_pictures(svc: ComfyUIService, d, meta: dict, scene: str, picture
         if got:
             made.append((got[0], role, got[1]))
     return made
+
+
+async def _match_text_to_pictures(script: dict, pictures: list[tuple[bytes, dict]], scene: str, auto_refs_on: bool,
+                                  job: str, started: float) -> tuple[dict[str, str], str]:
+    """Make the words agree with the pictures. The text encoder weighs the prompt heavily, so a scene text that says
+    "a woman with brown hair in a blue dress" beats a character sheet of someone else. Returns how each actor with a
+    user picture looks (read from that picture) and the scene text without the people's looks (every actor will
+    have a picture: the user's or one made from their description)."""
+    actors = script.get("actors") or []
+    actor_ids = {str(a.get("id")) for a in actors}
+    sheets = [(str(r.get("for")), data) for data, r in pictures if str(r.get("for")) in actor_ids]
+    if not sheets and not (auto_refs_on and actors):
+        return {}, scene
+    import base64
+
+    ollama = OllamaService()
+    looks: dict[str, str] = {}
+    try:
+        for n, (aid, data) in enumerate(sheets, 1):
+            jobs.set_progress(job, started, phase="working", pct=2, step=f"reading character sheet {n} of {len(sheets)}")
+            if aid not in looks:
+                looks[aid] = await ollama.describe_person(base64.b64encode(data).decode())
+        if scene.strip():
+            jobs.set_progress(job, started, phase="working", pct=3, step="matching the prompt to the pictures")
+            scene = await ollama.scene_without_looks(scene) or scene
+    except (OllamaError, httpx.HTTPError):
+        scene = ""  # can't rewrite it: drop the scene text rather than let it contradict the pictures
+    finally:
+        try:
+            await ollama.unload()  # free the GPU for ComfyUI
+        except Exception:
+            pass
+    return {k: v for k, v in looks.items() if v}, scene
 
 
 async def _h3_files(svc: ComfyUIService) -> dict:
@@ -373,11 +415,17 @@ async def make_video(
         if not m.get("turbo_lora"):
             raise ComfyUIError("The MiniMax H3 turbo LoRA (minimax_h3_ref2v_turbo_4step) is missing in ComfyUI/models/loras.")
         scene_text = prompt.strip() or (meta.get("script") or {}).get("video_prompt", "")
+        script = meta.get("script") or {}
+        looks, scene_text = await _match_text_to_pictures(script, pictures, scene_text, auto_refs, job, started)
         made: list[dict] = []
         if auto_refs:
             for data, role, url in await _auto_pictures(svc, d, meta, scene_text, pictures, job, started):
                 pictures.append((data, role))
                 made.append({**role, "url": url})
+        for _, r in pictures:  # a sheet we made from an actor's description looks like that description
+            if r.get("auto") and r.get("for") != "setting":
+                a = next((a for a in script.get("actors") or [] if str(a.get("id")) == r["for"]), {})
+                looks.setdefault(r["for"], (a.get("description") or "").strip())
         jobs.set_progress(job, started, phase="working", step="sending the guide video and the reference pictures", pct=8)
         ref_names = []
         for i, (data, _) in enumerate(pictures):
@@ -389,7 +437,7 @@ async def make_video(
         guide_name = await svc.upload_image(guide_copy)
         w, h = int(meta.get("width") or 864), int(meta.get("height") or 480)
         frames = h3_control_length(int(meta.get("frames") or 124))
-        text = guide_prompt(scene_text, meta.get("script") or {}, control, [r for _, r in pictures])
+        text = guide_prompt(scene_text, meta.get("script") or {}, control, [r for _, r in pictures], looks)
         wf = h3_control_video_workflow(
             reference_names=ref_names, control_video_name=guide_name, prompt=text, width=w, height=h, length=frames,
             unet=m["unet"], clip=m["clip"], video_vae=m["video_vae"], audio_vae=m.get("audio_vae"),

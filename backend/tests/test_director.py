@@ -70,6 +70,10 @@ def test_scripts_save_and_load():
 
 def _record(frames=6):
     rid = client.post("/api/director/recordings", data={"script": json.dumps(SCRIPT), "fps": "24", "width": "64", "height": "32"}).json()["id"]
+    for kind in ("set", "setdepth"):
+        r = client.post(f"/api/director/recordings/{rid}/frames", data={"kind": kind, "first": "0"},
+                        files=[("frames", ("0.jpg", _jpeg("#999999"), "image/jpeg"))])
+        assert r.status_code == 200, r.text
     for kind in ("beauty", "depth", "pose"):
         files = [("frames", (f"{i}.jpg", _jpeg(), "image/jpeg")) for i in range(frames)]
         r = client.post(f"/api/director/recordings/{rid}/frames", data={"kind": kind, "first": "0"}, files=files)
@@ -146,6 +150,14 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
     for name, fn in (("status", status), ("combo", combo), ("has_node", has_node), ("upload_image", upload),
                      ("queue_prompt", queue), ("wait_for", wait_for), ("download_outputs", download)):
         monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
+    async def chat(self, msgs, model=None, fmt=None, on_progress=None, step="", num_predict=None):
+        return "a tall woman in a white dress" if msgs[0].get("images") else "the woman and the man talk"
+
+    async def unload(self, model=None):
+        return None
+
+    monkeypatch.setattr(ollama_service.OllamaService, "chat", chat)
+    monkeypatch.setattr(ollama_service.OllamaService, "unload", unload)
     roles = [{"for": "a", "label": "Ann"}, {"for": "plant", "label": "potted plant"}]
     r = client.post("/api/director/video", data={"recording_id": rid, "prompt": "two friends", "control": "pose", "strength": "0.8",
                                                  "roles": json.dumps(roles), "auto_refs": "false"},
@@ -155,7 +167,8 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
     assert body["url"].endswith(".mp4") and body["control"] == "pose"
     lv = next(n for n in sent["wf"].values() if n["class_type"] == "VHS_LoadVideo")
     assert lv["inputs"]["video"].endswith("_pose.mp4")
-    assert "Exactly 2 people" in body["prompt"] and "<Picture 1> is Ann's character sheet" in body["prompt"]
+    assert "Exactly 2 people" in body["prompt"] and "<Picture 1> is Ann's character sheet: a tall woman in a white dress" in body["prompt"]
+    assert "the woman and the man talk" in body["prompt"] and "two friends" not in body["prompt"]
     assert "<Picture 2> shows the potted plant" in body["prompt"]
     r2v = next(n for n in sent["wf"].values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
     assert "ref_images.ref_image_1" in r2v
@@ -184,7 +197,7 @@ def test_video_makes_missing_pictures_automatically(monkeypatch):
         return {"available": True, "unet": "u", "clip": "c", "video_vae": "v", "audio_vae": None, "turbo_lora": "turbo.safetensors"}
 
     async def upload(self, path):
-        return path.name
+        return f"{path.parent.name}/{path.name}"
 
     async def queue(self, wf, extra=None):
         queued.append(wf)
@@ -205,6 +218,14 @@ def test_video_makes_missing_pictures_automatically(monkeypatch):
     for name, fn in (("status", status), ("combo", combo), ("has_node", has_node), ("upload_image", upload),
                      ("queue_prompt", queue), ("wait_for", wait_for), ("download_outputs", download)):
         monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
+    async def chat(self, msgs, model=None, fmt=None, on_progress=None, step="", num_predict=None):
+        return "the two people meet"
+
+    async def unload(self, model=None):
+        return None
+
+    monkeypatch.setattr(ollama_service.OllamaService, "chat", chat)
+    monkeypatch.setattr(ollama_service.OllamaService, "unload", unload)
     r = client.post("/api/director/video", data={"recording_id": rid, "prompt": "two friends meet", "control": "depth"})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -216,9 +237,13 @@ def test_video_makes_missing_pictures_automatically(monkeypatch):
     place = queued[n_actors]
     assert next(n for n in place.values() if n["class_type"] == "CheckpointLoaderSimple")["inputs"]["ckpt_name"] == "epicrealism_sd15.safetensors"
     assert any(n["class_type"] == "ControlNetApplyAdvanced" for n in place.values())
+    loads = [n["inputs"]["image"] for n in place.values() if n["class_type"] == "LoadImage"]
+    assert sorted(loads) == ["set/00001.jpg", "setdepth/00001.jpg"]  # the empty set, not the first frame with people
+    assert "nobody in the frame" in next(n for n in place.values() if n["class_type"] == "CLIPTextEncode")["inputs"]["text"]
     r2v = next(n for n in queued[-1].values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
     assert f"ref_images.ref_image_{n_actors}" in r2v
-    assert "<Picture 1> is" in body["prompt"] and f"<Picture {n_actors + 1}> shows the place" in body["prompt"]
+    assert "<Picture 1> is" in body["prompt"] and f"<Picture {n_actors + 1}> shows the empty place" in body["prompt"]
+    assert "the two people meet" in body["prompt"] and "two friends meet" not in body["prompt"]  # looks taken out
     assert len(body["auto_pictures"]) == n_actors + 1 and body["auto_pictures"][-1]["for"] == "setting"
     # turned off: nothing extra is made
     queued.clear()

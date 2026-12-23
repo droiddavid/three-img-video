@@ -181,8 +181,8 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
     const { w, h } = dims();
     try {
       const rec = await api.directorNewRecording(script, fps, w, h);
-      const pending: Record<string, Blob[]> = { beauty: [], grey: [], depth: [], pose: [] };
-      const firsts: Record<string, number> = { beauty: 0, grey: 0, depth: 0, pose: 0 };
+      const pending: Record<string, Blob[]> = { beauty: [], grey: [], depth: [], pose: [], set: [], setdepth: [] };
+      const firsts: Record<string, number> = { beauty: 0, grey: 0, depth: 0, pose: 0, set: 0, setdepth: 0 };
       const flush = async (kind: string) => {
         if (!pending[kind].length) return;
         await api.directorAddFrames(rec.id, kind, firsts[kind], pending[kind]);
@@ -196,10 +196,10 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
         onFrame: async (kind, i, blob) => {
           pending[kind].push(blob);
           if (kind === 'beauty') setProgress(`Recording frame ${i + 1} of ${frames} (${w}×${h})`);
-          if (pending[kind].length >= 24) await flush(kind);
+          if (pending[kind].length >= 24 || kind === 'set' || kind === 'setdepth') await flush(kind);
         },
       });
-      for (const k of kinds) await flush(k);
+      for (const k of [...kinds, 'set', 'setdepth']) await flush(k);
       setProgress('Making the videos (ffmpeg)…');
       const done = await api.directorFinish(rec.id);
       setRecording({ id: rec.id, videos: done.videos, frames: done.frames });

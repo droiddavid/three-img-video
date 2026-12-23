@@ -20,7 +20,8 @@ export interface RecordOptions {
   /** Zoom in from the same camera spot so the actors fill the picture. */
   frameActors?: boolean;
   kinds: RecordKind[];
-  onFrame: (kind: RecordKind, index: number, jpeg: Blob) => Promise<void>;
+  /** Frames of the recorded passes, plus 'set' / 'setdepth': one picture of the set with the actors hidden. */
+  onFrame: (kind: RecordKind | 'set' | 'setdepth', index: number, jpeg: Blob) => Promise<void>;
   cancelled?: () => boolean;
 }
 
@@ -575,6 +576,28 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
             fragmentShader: 'uniform float uNear; uniform float uFar; varying float vZ; void main(){ float d = clamp((vZ-uNear)/(uFar-uNear),0.0,1.0); gl_FragColor = vec4(vec3(pow(1.0-d,1.4)),1.0); }',
             side: THREE.DoubleSide,
           });
+          if (o.kinds.includes('beauty')) {
+            // the empty set (actors hidden, props kept) from the opening camera: the source of the "place" picture,
+            // so the photo of the place has no people in it to compete with the character sheets
+            o.stage.setTime(0);
+            placeCamera(0);
+            applyCutaway.current();
+            const actors = o.stage.group.children.filter((c) => c.userData.actor && c.visible);
+            actors.forEach((c) => (c.visible = false));
+            try {
+              scene.background = bg;
+              gl.render(scene, cam);
+              await o.onFrame('set', 0, await toBlob('image/jpeg', 0.92));
+              scene.background = new THREE.Color('#000000');
+              scene.overrideMaterial = depthMat;
+              gl.render(scene, cam);
+              await o.onFrame('setdepth', 0, await toBlob('image/jpeg', 0.92));
+            } finally {
+              scene.overrideMaterial = null;
+              scene.background = bg;
+              actors.forEach((c) => (c.visible = true));
+            }
+          }
           for (let i = 0; i < o.frames; i++) {
             if (o.cancelled?.()) throw new Error('Stopped');
             o.stage.setTime(i / o.fps);

@@ -286,6 +286,32 @@ class OllamaService:
         )
         return text.strip()
 
+    async def describe_person(self, image_b64: str, model: str | None = None) -> str:
+        """One sentence on how the person in a character sheet looks, so the video prompt agrees with the picture."""
+        ask = (
+            "This is a character sheet of one person (several views of the same person). In ONE sentence of at most 40 "
+            "words, describe only how they look, for a casting note: apparent age, skin tone, hair (colour, length, "
+            "style), facial hair, build, and every item of clothing, shoes and accessories with colours. "
+            "No names, no guesses about personality, no background. Output only the sentence."
+        )
+        text = await self.chat([{"role": "user", "content": ask, "images": [image_b64]}], model=model,
+                               step="looking at the character sheets", num_predict=200)
+        return text.strip().strip('"').strip()
+
+    async def scene_without_looks(self, scene: str, model: str | None = None) -> str:
+        """The scene text with every description of what the people look like removed (their looks come from
+        reference pictures), keeping who does what, the setting and the camera."""
+        ask = (
+            "Rewrite the film scene description below. Remove EVERY detail about what the people look like: age, "
+            "skin, hair, face, body, clothes, shoes, accessories worn. Refer to each person only by a plain role "
+            "such as 'the woman', 'the man', 'the first person'. Keep everything else unchanged: the setting, "
+            "objects, actions, order of events and the camera. Output only the rewritten text.\n\n"
+            f"SCENE: {scene.strip()}"
+        )
+        text = await self.chat([{"role": "user", "content": ask}], model=model,
+                               step="matching the prompt to your pictures", num_predict=600)
+        return text.strip().strip('"').strip()
+
     async def design_scene(
         self,
         prompt: str,

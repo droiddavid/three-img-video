@@ -17,7 +17,7 @@ SHEET_NEGATIVE = (
     "different people, two different persons, extra limbs, bad anatomy, deformed, blurry, lowres, text, watermark, logo"
 )
 PLACE_NEGATIVE = (
-    "3d render, cgi, video game, mannequin, doll, plastic, toy, miniature, cartoon, illustration, painting, "
+    "people, person, man, woman, child, figure, statue, 3d render, cgi, video game, mannequin, doll, plastic, toy, miniature, cartoon, illustration, painting, "
     "flat colours, plain coloured surfaces, low poly, blurry, lowres, deformed, text, watermark, logo"
 )
 
@@ -56,13 +56,11 @@ def character_sheet_prompt(description: str) -> str:
     )
 
 
-def place_prompt(scene: str, script: dict) -> str:
-    people = [(a.get("description") or "").strip().rstrip(".") for a in (script.get("actors") or [])]
-    who = "; ".join(p for p in people if p)
+def place_prompt(scene: str) -> str:
+    """The empty set as a real photo. No people: the people come only from the character sheets."""
     parts = [
-        "real photograph, a still from a live-action film shot on location",
+        "real photograph of an empty location, a still from a live-action film shot on location, nobody in the frame",
         (scene or "").strip().rstrip("."),
-        f"real people: {who}" if who else "",
         "real materials and textures, natural light, true-to-life colours, soft realistic shadows, subtle film grain, "
         "35mm lens, sharp focus, photorealistic",
     ]
