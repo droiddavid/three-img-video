@@ -249,7 +249,7 @@ export const api = {
   directorVideoOptions: () => http.get<DirectorVideoOptions>('/director/video/options', { timeout: 60_000 }).then((r) => r.data),
   directorVideo: (args: {
     recordingId: string; refs: { file: Blob; for: string; label: string }[]; prompt: string; control: 'grey' | 'depth' | 'pose';
-    strength: number; endPercent: number; fast: boolean; jobId: string; signal?: AbortSignal;
+    strength: number; endPercent: number; quality: 'fast' | 'better'; autoRefs: boolean; jobId: string; signal?: AbortSignal;
   }) => {
     const form = new FormData();
     form.append('recording_id', args.recordingId);
@@ -259,9 +259,11 @@ export const api = {
     form.append('control', args.control);
     form.append('strength', String(args.strength));
     form.append('end_percent', String(args.endPercent));
-    form.append('fast', String(args.fast));
+    form.append('quality', args.quality);
+    form.append('auto_refs', String(args.autoRefs));
     form.append('job_id', args.jobId);
-    return http.post<{ url: string; frames: number; width: number; height: number; control: string; prompt: string; elapsed_s: number }>(
+    return http.post<{ url: string; frames: number; width: number; height: number; control: string; prompt: string; elapsed_s: number;
+      auto_pictures: { for: string; label: string; url: string }[] }>(
       '/director/video', form, { timeout: 6 * 60 * 60_000, signal: args.signal }).then((r) => r.data);
   },
 };

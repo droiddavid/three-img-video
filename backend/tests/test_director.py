@@ -124,7 +124,7 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
 
     async def h3_models(svc):
         return {"available": True, "unet": "u.safetensors", "clip": "c.safetensors", "video_vae": "v.safetensors",
-                "audio_vae": None, "turbo_lora": None}
+                "audio_vae": None, "turbo_lora": "turbo.safetensors"}
 
     async def upload(self, path):
         return path.name
@@ -133,7 +133,7 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
         sent["wf"] = wf
         return "pid"
 
-    async def wait_for(self, pid):
+    async def wait_for(self, pid, **kw):
         return {"outputs": {}}
 
     async def download(self, hist, d):
@@ -148,7 +148,7 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
         monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
     roles = [{"for": "a", "label": "Ann"}, {"for": "plant", "label": "potted plant"}]
     r = client.post("/api/director/video", data={"recording_id": rid, "prompt": "two friends", "control": "pose", "strength": "0.8",
-                                                 "roles": json.dumps(roles)},
+                                                 "roles": json.dumps(roles), "auto_refs": "false"},
                     files=[("refs", ("r.jpg", _jpeg(), "image/jpeg")), ("refs", ("p.jpg", _jpeg("#228822"), "image/jpeg"))])
     assert r.status_code == 200, r.text
     body = r.json()
@@ -159,7 +159,71 @@ def test_video_runs_the_workflow_in_comfyui(monkeypatch, tmp_path):
     assert "<Picture 2> shows the potted plant" in body["prompt"]
     r2v = next(n for n in sent["wf"].values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
     assert "ref_images.ref_image_1" in r2v
-    assert not any(n["class_type"] == "LoraLoaderModelOnly" for n in sent["wf"].values())  # quality mode: no turbo
+    assert any(n["class_type"] == "LoraLoaderModelOnly" for n in sent["wf"].values())  # always the turbo LoRA
+    assert next(n for n in sent["wf"].values() if n["class_type"] == "BasicScheduler")["inputs"]["steps"] == 8  # "better" default
+
+
+def test_video_makes_missing_pictures_automatically(monkeypatch):
+    """No pictures from the user: a photo character sheet per actor and a photo of the place are made first."""
+    rid = _record()
+    client.post(f"/api/director/recordings/{rid}/finish")
+    queued = []
+
+    async def status(self):
+        return {"online": True}
+
+    async def combo(self, node, field):
+        return {"CheckpointLoaderSimple": ["v1-5.safetensors", "sd_xl_base.safetensors", "juggernautXL_v9.safetensors",
+                                           "epicrealism_sd15.safetensors"],
+                "ControlNetLoader": ["control_v11f1p_sd15_depth.pth"]}.get(node, ["minimax_h3_fun_controlnet.safetensors"])
+
+    async def has_node(self, name):
+        return True
+
+    async def h3_models(svc):
+        return {"available": True, "unet": "u", "clip": "c", "video_vae": "v", "audio_vae": None, "turbo_lora": "turbo.safetensors"}
+
+    async def upload(self, path):
+        return path.name
+
+    async def queue(self, wf, extra=None):
+        queued.append(wf)
+        return str(len(queued))
+
+    async def wait_for(self, pid, **kw):
+        return {"pid": pid}
+
+    async def download(self, hist, d):
+        wf = queued[int(hist["pid"]) - 1]
+        video = any(n["class_type"] == "VHS_VideoCombine" for n in wf.values())
+        p = d / (f"out{hist['pid']}.mp4" if video else f"img{hist['pid']}.png")
+        p.write_bytes(b"fake" if video else b"\x89PNG fake")
+        return [p]
+
+    from app.api.routes import comfyui as comfy_route
+    monkeypatch.setattr(comfy_route, "_h3_models", h3_models)
+    for name, fn in (("status", status), ("combo", combo), ("has_node", has_node), ("upload_image", upload),
+                     ("queue_prompt", queue), ("wait_for", wait_for), ("download_outputs", download)):
+        monkeypatch.setattr(comfyui_service.ComfyUIService, name, fn)
+    r = client.post("/api/director/video", data={"recording_id": rid, "prompt": "two friends meet", "control": "depth"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    n_actors = len(SCRIPT["actors"])
+    assert len(queued) == n_actors + 2  # sheets, the place, then the video
+    sheet = queued[0]
+    assert next(n for n in sheet.values() if n["class_type"] == "CheckpointLoaderSimple")["inputs"]["ckpt_name"] == "juggernautXL_v9.safetensors"
+    assert "character reference sheet" in next(n for n in sheet.values() if n["class_type"] == "CLIPTextEncode")["inputs"]["text"]
+    place = queued[n_actors]
+    assert next(n for n in place.values() if n["class_type"] == "CheckpointLoaderSimple")["inputs"]["ckpt_name"] == "epicrealism_sd15.safetensors"
+    assert any(n["class_type"] == "ControlNetApplyAdvanced" for n in place.values())
+    r2v = next(n for n in queued[-1].values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")["inputs"]
+    assert f"ref_images.ref_image_{n_actors}" in r2v
+    assert "<Picture 1> is" in body["prompt"] and f"<Picture {n_actors + 1}> shows the place" in body["prompt"]
+    assert len(body["auto_pictures"]) == n_actors + 1 and body["auto_pictures"][-1]["for"] == "setting"
+    # turned off: nothing extra is made
+    queued.clear()
+    r = client.post("/api/director/video", data={"recording_id": rid, "control": "depth", "auto_refs": "false"})
+    assert r.status_code == 200 and len(queued) == 1 and r.json()["auto_pictures"] == []
 
 
 def test_grey_guide_prompt_names_the_colours():
@@ -210,3 +274,40 @@ def test_missing_actions_are_found_and_asked_for(monkeypatch):
     r = client.post("/api/director/plan", json={"instructions": d, "objects": [{"id": "table", "position": [0, 0, 0], "size": [1, 0.4, 0.6]}]})
     assert r.status_code == 200, r.text
     assert "hug" in seen[1] and any(a["type"] == "hug" for a in r.json()["script"]["actions"])
+
+
+def test_wait_for_notices_a_dropped_job_and_allows_long_jobs(monkeypatch):
+    import asyncio as aio
+
+    import httpx
+
+    calls = {"history": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/history/"):
+            calls["history"] += 1
+            return httpx.Response(200, json={})
+        if request.url.path == "/queue":
+            return httpx.Response(200, json={"queue_running": [], "queue_pending": []})
+        return httpx.Response(404)
+
+    svc = comfyui_service.ComfyUIService()
+    svc._transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(aio, "sleep", _no_sleep)
+    clock = {"t": 0.0}
+
+    class Loop:
+        def time(self):
+            clock["t"] += 5
+            return clock["t"]
+
+    monkeypatch.setattr(aio, "get_running_loop", lambda: Loop())
+    try:
+        aio.run(svc.wait_for("pid", timeout_s=3600))
+        raise AssertionError("should have failed")
+    except comfyui_service.ComfyUIError as e:
+        assert "dropped the job" in str(e)
+
+
+async def _no_sleep(*a, **k):
+    return None

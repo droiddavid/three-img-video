@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     # ComfyUI (image workflows)
     comfyui_url: str = "http://127.0.0.1:8000"  # ComfyUI Desktop default; the portable/git install uses 8188
     comfyui_timeout_s: float = 1800.0  # first H3 run loads ~40 GB of models
+    comfyui_video_timeout_s: float = 4 * 3600.0  # an H3 video on an 8 GB laptop GPU takes ~2-3 min per step
 
     # Photo -> 3D (MoGe-2 + Grounding DINO + SAM 2, run by app/workers/photo3d_worker.py).
     # A Python with PyTorch + CUDA. Empty = ComfyUI Desktop's own (~/Documents/ComfyUI/.venv), which has everything.

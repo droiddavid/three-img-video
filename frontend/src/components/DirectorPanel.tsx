@@ -48,12 +48,13 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
   const [videoPrompt, setVideoPrompt] = useState('');
   const [strength, setStrength] = useState(0.8);
   const [guideUntil, setGuideUntil] = useState(0.75);
-  const [fast, setFast] = useState(false);
+  const [quality, setQuality] = useState<'fast' | 'better'>('better');
   const [usePhoto, setUsePhoto] = useState(true);
+  const [autoRefs, setAutoRefs] = useState(true);
   const [hasPhoto, setHasPhoto] = useState(false);
   /** Reference pictures: character sheets for actors, pictures of objects / props, or the look of the place. */
   const [pics, setPics] = useState<{ id: string; file: File; url: string; for: string }[]>([]);
-  const [video, setVideo] = useState<{ url: string; elapsed_s: number } | null>(null);
+  const [video, setVideo] = useState<{ url: string; elapsed_s: number; made: { for: string; label: string; url: string }[] } | null>(null);
   const running = useRef<{ id: string; abort: AbortController; stop: boolean } | null>(null);
 
   const sceneId = record?.id ?? null;
@@ -243,6 +244,18 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
     });
   };
 
+  /** Turn the automatically made pictures into the user's own, so the next take reuses the same faces and place. */
+  const keepMade = async () => {
+    if (!video) return;
+    const kept = await Promise.all(video.made.map(async (m) => {
+      const blob = await (await fetch(m.url)).blob();
+      const file = new File([blob], m.url.split('/').pop() || 'ref.png', { type: blob.type });
+      return { id: crypto.randomUUID(), file, url: URL.createObjectURL(file), for: m.for };
+    }));
+    setPics((old) => [...old.filter((p) => !kept.some((k) => k.for === p.for)), ...kept].slice(0, 9));
+    setVideo({ ...video, made: [] });
+  };
+
   const makeVideo = async () => {
     if (!recording) return;
     const refs = pics.map((p) => ({ file: p.file as Blob, for: p.for, label: labelOf(p.for) }));
@@ -257,10 +270,10 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
     });
     try {
       const res = await api.directorVideo({
-        recordingId: recording.id, refs, prompt: videoPrompt, control: guide, strength, endPercent: guideUntil, fast,
+        recordingId: recording.id, refs, prompt: videoPrompt, control: guide, strength, endPercent: guideUntil, quality, autoRefs,
         jobId: r.id, signal: r.abort.signal,
       });
-      setVideo({ url: res.url, elapsed_s: res.elapsed_s });
+      setVideo({ url: res.url, elapsed_s: res.elapsed_s, made: res.auto_pictures ?? [] });
     } catch (e) {
       if (!wasStopped(e)) setError(errorText(e));
     } finally {
@@ -421,8 +434,9 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
           </div>
           <div className="refs">
             <div className="hint">
-              Reference pictures (up to 9): a character sheet for each actor (face, front, back), and pictures of anything
-              that must look a certain way. Without them the people are invented from the descriptions.
+              Reference pictures (optional, up to 9): a character sheet for each actor (face, front, back), and pictures of
+              anything that must look a certain way. Whatever you leave out is made automatically as a real photo from the
+              descriptions, so the video is photoreal either way.
             </div>
             {pics.map((p, i) => (
               <div className="ref-row" key={p.id}>
@@ -446,7 +460,14 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
               </label>
             )}
             <label className="check">
-              <input type="checkbox" checked={fast} onChange={(e) => setFast(e.target.checked)} /> fast (turbo, 4 steps: much quicker, weaker likeness)
+              <input type="checkbox" checked={autoRefs} onChange={(e) => setAutoRefs(e.target.checked)} /> make photo pictures for whatever is missing (character sheets, the place)
+            </label>
+            <label className="check">
+              Quality{' '}
+              <select value={quality} onChange={(e) => setQuality(e.target.value as 'fast' | 'better')}>
+                <option value="better">better: 8 steps (about 20 min on an 8 GB card)</option>
+                <option value="fast">fast: 4 steps (about 10 min, weaker likeness)</option>
+              </select>
             </label>
           </div>
           <button className="primary" disabled={!!busy || !recording || !status?.comfyui.online} onClick={makeVideo}
@@ -457,6 +478,18 @@ export default function DirectorPanel({ spec, record, status, stage, sceneRef, r
             <div className="recorded">
               <video src={video.url} controls loop style={{ width: '100%' }} />
               <div className="muted">took {Math.round(video.elapsed_s / 60)} min · <a href={video.url} download>download</a></div>
+              {video.made.length > 0 && (
+                <div className="refs">
+                  <div className="hint">Made automatically for this video. Keep them so the people look the same in the next take:</div>
+                  {video.made.map((m) => (
+                    <div className="ref-row" key={m.url}>
+                      <img src={m.url} alt="" />
+                      <span className="muted">{m.for === 'setting' ? 'the place' : `${m.label} (character sheet)`}</span>
+                    </div>
+                  ))}
+                  <button onClick={keepMade} disabled={!!busy}>Keep these pictures</button>
+                </div>
+              )}
             </div>
           )}
         </>

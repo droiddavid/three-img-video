@@ -100,9 +100,13 @@ class ComfyUIService:
                 raise ComfyUIError(summarise_rejection(r.text))
             return r.json()["prompt_id"]
 
-    async def wait_for(self, prompt_id: str, poll_s: float = 1.5) -> dict:
+    async def wait_for(self, prompt_id: str, poll_s: float = 1.5, timeout_s: float | None = None) -> dict:
+        """Wait for a queued prompt. Long jobs (an H3 video on an 8 GB card can take an hour) are fine: the deadline
+        only stops a job that runs past timeout_s. If ComfyUI drops the job (crash or restart) we say so at once."""
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + settings.comfyui_timeout_s
+        limit = timeout_s or settings.comfyui_timeout_s
+        deadline = loop.time() + limit
+        next_queue_check = loop.time() + 30
         async with self._client() as c:
             while loop.time() < deadline:
                 r = await c.get(f"/history/{prompt_id}")
@@ -112,8 +116,25 @@ class ComfyUIService:
                     return hist
                 if hist and hist.get("status", {}).get("status_str") == "error":
                     raise ComfyUIError(summarise_error(hist["status"]))
+                if not hist and loop.time() >= next_queue_check:
+                    next_queue_check = loop.time() + 30
+                    if not await self._in_queue(c, prompt_id):
+                        await asyncio.sleep(3)  # it may have just finished: look at the history once more
+                        if not (await c.get(f"/history/{prompt_id}")).json().get(prompt_id):
+                            raise ComfyUIError("ComfyUI dropped the job: it is neither queued, running nor finished. "
+                                               "ComfyUI probably crashed or was restarted; see its log.")
                 await asyncio.sleep(poll_s)
-        raise ComfyUIError("Timed out waiting for ComfyUI")
+        raise ComfyUIError(f"ComfyUI was still working after {round(limit / 60)} minutes, so it was stopped. "
+                           "Use fewer steps or a shorter clip, or raise COMFYUI_VIDEO_TIMEOUT_S in backend/.env.")
+
+    @staticmethod
+    async def _in_queue(c: httpx.AsyncClient, prompt_id: str) -> bool:
+        try:
+            q = (await c.get("/queue")).json()
+        except (httpx.HTTPError, ValueError):
+            return True  # can't tell: keep waiting
+        return any(len(item) > 1 and item[1] == prompt_id
+                   for item in (q.get("queue_running") or []) + (q.get("queue_pending") or []))
 
     async def download_outputs(self, history: dict, dest_dir: Path) -> list[Path]:
         saved: list[Path] = []

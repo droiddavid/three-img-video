@@ -16,9 +16,17 @@ from app.core.config import settings
 from app.core.files import media_url, new_name
 from app.models.director import GUIDE_COLOURS, Script, missing_actions, script_schema
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
-from app.services.comfyui_workflows import h3_control_length, h3_control_video_workflow
+from app.services import auto_refs
+from app.services.comfyui_workflows import (
+    TXT2IMG_NEGATIVE,
+    h3_control_length,
+    h3_control_video_workflow,
+    photoreal_workflow,
+    txt2img_workflow,
+)
 from app.services.director_prompt import director_messages
 from app.services.ffmpeg_service import FFmpegError, FFmpegService
+from app.services.model_family import model_family
 from app.services.ollama_service import OllamaError, OllamaService, _extract_json
 
 router = APIRouter(prefix="/director", tags=["director"])
@@ -217,6 +225,80 @@ def guide_prompt(scene: str, script: dict, control: str, pictures: list[dict] | 
     ]
     return "\n\n".join(p for p in parts if p)
 
+def _first_frame(d, kind: str):
+    files = sorted((d / "frames" / kind).glob("*.jpg"))
+    return files[0] if files else None
+
+
+async def _run_image(svc: ComfyUIService, wf: dict, d) -> tuple[bytes, str] | None:
+    out = d / "auto"
+    out.mkdir(exist_ok=True)
+    files = [f for f in await svc.run_workflow(wf, out) if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
+    if not files:
+        return None
+    final = settings.images_dir / new_name("ref", files[0].suffix.lower())
+    final.write_bytes(files[0].read_bytes())
+    return final.read_bytes(), media_url(final)
+
+
+async def _auto_pictures(svc: ComfyUIService, d, meta: dict, scene: str, pictures: list[tuple[bytes, dict]],
+                         job: str, started: float) -> list[tuple[bytes, dict, str]]:
+    """Make the reference pictures the user didn't give: a character sheet per actor without one, and a photo of
+    the place (the first recorded frame repainted as a real photograph). Up to 9 pictures in all."""
+    script = meta.get("script") or {}
+    have = {str(r.get("for") or "") for _, r in pictures}
+    room = 9 - len(pictures)
+    todo: list[tuple[str, dict]] = []
+    for a in script.get("actors") or []:
+        if str(a.get("id")) not in have:
+            todo.append(("actor", a))
+    if "setting" not in have and _first_frame(d, "beauty"):
+        todo.append(("setting", {}))
+    todo = todo[:max(0, room)]
+    if not todo:
+        return []
+    checkpoints = await svc.combo("CheckpointLoaderSimple", "ckpt_name")
+    if not checkpoints:
+        return []
+    made: list[tuple[bytes, dict, str]] = []
+    for n, (kind, a) in enumerate(todo, 1):
+        pct = 2 + round(6 * n / len(todo))
+        if kind == "actor":
+            name = a.get("name") or a.get("id")
+            jobs.set_progress(job, started, phase="working", pct=pct,
+                              step=f"making a photo character sheet for {name} ({n}/{len(todo)})")
+            ck = auto_refs.pick_checkpoint(checkpoints)
+            fam = model_family(ck)
+            wf = txt2img_workflow(checkpoint=ck, prompt=auto_refs.character_sheet_prompt(a.get("description") or ""),
+                                  negative=auto_refs.SHEET_NEGATIVE + ", " + TXT2IMG_NEGATIVE, count=1,
+                                  width=1216 if fam != "sd15" else 768, height=832 if fam != "sd15" else 512,
+                                  steps=28 if fam != "sd15" else 30, cfg=5.5 if fam != "sd15" else 7.0)
+            role = {"for": str(a.get("id")), "label": name, "auto": True}
+        else:
+            jobs.set_progress(job, started, phase="working", pct=pct,
+                              step=f"making a photo of the place ({n}/{len(todo)})")
+            frame, depth = _first_frame(d, "beauty"), _first_frame(d, "depth")
+            controlnets = await svc.combo("ControlNetLoader", "control_net_name") if depth else []
+            pair = auto_refs.pick_depth_controlnet(controlnets, checkpoints)
+            ck = pair[1] if pair else auto_refs.pick_checkpoint(checkpoints)
+            image = await svc.upload_image(frame)
+            depth_name = await svc.upload_image(depth) if pair else None
+            fam = model_family(ck)
+            wf = photoreal_workflow(
+                checkpoint=ck, image_name=image, prompt=auto_refs.place_prompt(scene, script),
+                negative=auto_refs.PLACE_NEGATIVE, denoise=0.75 if pair else 0.55, steps=30,
+                cfg=6.0 if fam != "sd15" else 7.0, megapixels=0.5 if fam == "sd15" else 1.0,
+                controlnet=pair[0] if pair else None, control_image_name=depth_name, control_strength=0.8)
+            role = {"for": "setting", "label": "the place", "auto": True}
+        try:
+            got = await _run_image(svc, wf, d)
+        except ComfyUIError:
+            got = None  # a missing picture only weakens the likeness; the video still gets made
+        if got:
+            made.append((got[0], role, got[1]))
+    return made
+
+
 async def _h3_files(svc: ComfyUIService) -> dict:
     from app.api.routes.comfyui import _h3_models, _pick
 
@@ -246,6 +328,8 @@ async def make_video(
     strength: float = Form(0.8),
     end_percent: float = Form(0.75),
     fast: bool = Form(False),
+    quality: str = Form("better"),
+    auto_refs: bool = Form(True),
     steps: int = Form(0),
     seed: int = Form(-1),
     job_id: str = Form(""),
@@ -283,7 +367,18 @@ async def make_video(
             raise ComfyUIError("MiniMax H3 Fun ControlNet is not fully installed in ComfyUI (missing: "
                                + ", ".join(missing + [n for n, ok in (("MiniMaxH3FunControlNetApply", m["controlnet_node"]),
                                                                       ("VHS_LoadVideo", m["load_video_node"])) if not ok]) + ").")
-        jobs.set_progress(job, started, phase="working", step="sending the guide video and the reference pictures", pct=5)
+        # Always the turbo LoRA: this graph has no CFG, and without it the base model gives soft, washed-out video.
+        # More steps = better faces and likeness: "fast" 4 (~10 min on an 8 GB card), "better" 8 (~20 min).
+        n_steps = steps or (4 if (fast or quality == "fast") else 8)
+        if not m.get("turbo_lora"):
+            raise ComfyUIError("The MiniMax H3 turbo LoRA (minimax_h3_ref2v_turbo_4step) is missing in ComfyUI/models/loras.")
+        scene_text = prompt.strip() or (meta.get("script") or {}).get("video_prompt", "")
+        made: list[dict] = []
+        if auto_refs:
+            for data, role, url in await _auto_pictures(svc, d, meta, scene_text, pictures, job, started):
+                pictures.append((data, role))
+                made.append({**role, "url": url})
+        jobs.set_progress(job, started, phase="working", step="sending the guide video and the reference pictures", pct=8)
         ref_names = []
         for i, (data, _) in enumerate(pictures):
             ref = d / (f"{recording_id}_ref{i}" + (".png" if data[:4] == b"\x89PNG" else ".jpg"))
@@ -294,28 +389,29 @@ async def make_video(
         guide_name = await svc.upload_image(guide_copy)
         w, h = int(meta.get("width") or 864), int(meta.get("height") or 480)
         frames = h3_control_length(int(meta.get("frames") or 124))
-        text = guide_prompt(prompt.strip() or (meta.get("script") or {}).get("video_prompt", ""), meta.get("script") or {},
-                            control, [r for _, r in pictures])
+        text = guide_prompt(scene_text, meta.get("script") or {}, control, [r for _, r in pictures])
         wf = h3_control_video_workflow(
             reference_names=ref_names, control_video_name=guide_name, prompt=text, width=w, height=h, length=frames,
             unet=m["unet"], clip=m["clip"], video_vae=m["video_vae"], audio_vae=m.get("audio_vae"),
-            turbo_lora=m.get("turbo_lora") if fast else None, controlnet_patch=m["controlnet_patch"], strength=strength,
+            turbo_lora=m.get("turbo_lora"), controlnet_patch=m["controlnet_patch"], strength=strength,
             end_percent=max(0.2, min(1.0, end_percent)),
-            steps=steps or None, seed=None if seed < 0 else seed, fps=float(meta.get("fps") or 24))
+            steps=n_steps, seed=None if seed < 0 else seed, fps=float(meta.get("fps") or 24))
         pid = await svc.queue_prompt(wf)
-        jobs.set_progress(job, started, phase="working", step="MiniMax H3 is painting the video (this is slow)", pct=10,
+        jobs.set_progress(job, started, phase="working", pct=10,
+                          step=f"MiniMax H3 is painting the video: {n_steps} steps, about 2-3 min each on an 8 GB card",
                           detail=f"{frames} frames at {w}x{h}")
         try:
-            hist = await svc.wait_for(pid)
-        except asyncio.CancelledError:
-            await svc.interrupt()
+            hist = await svc.wait_for(pid, timeout_s=settings.comfyui_video_timeout_s)
+        except (asyncio.CancelledError, ComfyUIError):
+            await svc.interrupt()  # don't leave the GPU busy with a job nobody is waiting for
             raise
         files = [f for f in await svc.download_outputs(hist, d) if f.suffix.lower() in (".mp4", ".webm", ".mov")]
         if not files:
             raise ComfyUIError("ComfyUI finished but gave no video.")
         out = settings.videos_dir / new_name("director", files[0].suffix.lower())
         files[0].replace(out)
-        return {"url": media_url(out), "frames": frames, "width": w, "height": h, "control": control, "prompt": text}
+        return {"url": media_url(out), "frames": frames, "width": w, "height": h, "control": control, "prompt": text,
+                "auto_pictures": made}
 
     try:
         res = await jobs.run_job(job, work())
