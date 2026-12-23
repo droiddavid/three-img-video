@@ -13,6 +13,8 @@ export interface World {
   hasTerrain: boolean;
   /** Rough radius of the whole scene, for shadows and fog. */
   extent: number;
+  /** Every road on the stage (crossing roads open up for each other at junctions). */
+  roads: SceneObject[];
 }
 
 const DEG = Math.PI / 180;
@@ -97,6 +99,7 @@ export function makeWorld(objects: SceneObject[], camera?: [number, number, numb
     blocked: (x, z, margin = 0) => solids.some((s) => (x - s.x) ** 2 + (z - s.z) ** 2 < (s.r + margin) ** 2),
     hasTerrain: terrains.length > 0,
     extent: Math.min(extent, 200),
+    roads: objects.filter((o) => o.kind === 'road'),
   };
 }
 
@@ -145,7 +148,7 @@ export function settle(objects: SceneObject[], world: World): Map<string, number
     let best = world.hasTerrain ? world.heightAt(x, z) : 0;
     for (const p of placed) {
       if (p.o === o || NOT_SUPPORT.has(p.o.kind) || !footprintContains(p.o, x, z)) continue;
-      // a road is low in the middle (the carriageway) and kerb-high on its pavements
+      // a road is low in the middle (the carriageway) and curb-high on its sidewalks
       const top = p.o.kind === 'road' ? p.top - p.o.size[1] + roadTop(p.o, toLocal(p.o, x, z)[0]) : p.top;
       if ((top <= limit || p.o.kind === 'road') && top > best) best = top; // whatever stands on a road rests on it
     }
@@ -156,6 +159,7 @@ export function settle(objects: SceneObject[], world: World): Map<string, number
     return ground + (walls.length ? Math.max(...walls.map((w) => w.size[1])) : 2.7);
   };
 
+  const roadLevel = world.hasTerrain ? Math.max(0, ...objects.filter((o) => o.kind === 'road').map((o) => highestGroundUnder(o, world))) : 0;
   // Lowest first, so supports are placed before what rests on them.
   const order = [...objects].sort((a, b) => a.position[1] - b.position[1]);
   for (const o of order) {
@@ -164,7 +168,7 @@ export function settle(objects: SceneObject[], world: World): Map<string, number
     let fy: number;
     if (o.kind === 'terrain' || o.kind === 'forest' || o.kind === 'path' || o.kind === 'mesh') fy = y; // measured or laid out: keep as is
     else if (o.kind === 'floor') fy = floorY(o);
-    else if (o.kind === 'road' && world.hasTerrain) fy = highestGroundUnder(o, world); // a rigid slab rests on the bumps
+    else if (o.kind === 'road') fy = roadLevel; // a rigid slab on the bumps; roads that meet are level with each other
     else if (o.on && objects.some((t) => t.id === o.on && t.kind === 'terrain')) fy = world.heightAt(x, z) + Math.max(0, y);
     else {
       const attach = (o.attach ?? DEFAULT_ATTACH[o.kind] ?? (o.kind === 'ceiling' ? 'ceiling' : 'none')).toLowerCase();

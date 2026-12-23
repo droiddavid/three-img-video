@@ -111,3 +111,70 @@ def test_streets_are_scene_kinds():
     from app.models.scene import DESIGN_KINDS
 
     assert {"road", "shelter", "vehicle"} <= set(DESIGN_KINDS)
+
+
+def _road(**kw):
+    return {"id": "street", "kind": "road", "label": "street", "position": [0.0, 0.0, 0.0], "size": [30.0, 0.1, 100.0],
+            "rotation": [0.0, 0.0, 0.0], "count": None, "style": None, **kw}
+
+
+def _car(oid, label, x, z, size=(1.9, 1.5, 4.5), rot=0.0):
+    return {"id": oid, "kind": "vehicle", "label": label, "position": [x, 0.8, z], "size": list(size),
+            "rotation": [0.0, rot, 0.0]}
+
+
+def test_streets_are_tidied_from_the_users_words():
+    from app.services.street_layout import tidy_streets
+
+    objs = [_road(),
+            {"id": "sidewalk_left", "kind": "path", "label": "path", "position": [0, 0.1, 0], "size": [2.5, 0.1, 100],
+             "rotation": [0, 90, 0]},
+            _car("parked_1", "Parked Car 1", -10.5, 10, rot=180), _car("bus", "Moving Bus", 10.5, 5, (2.5, 3.2, 12)),
+            _car("traffic_1", "Traffic Car 1", 10.5, 2), _car("traffic_2", "Traffic Car 2", 10.5, 8)]
+    out, notes = tidy_streets(objs, "Street: 4 active lanes (2 each way) + 2 parked-car lanes. Bus stop on the corner.")
+    road = out[0]
+    assert road["count"] == 4 and "parking" in road["style"]
+    assert not any(o["id"] == "sidewalk_left" for o in out) and notes  # the road draws its own sidewalks
+    by = {o["id"]: o for o in out}
+    assert abs(by["parked_1"]["position"][0] + 7.8) < 0.01  # into the parking lane
+    for c in ("bus", "traffic_1", "traffic_2"):
+        assert abs(by[c]["position"][0] - 4.95) < 0.01 and by[c]["position"][1] == 0.0  # the nearest traffic lane
+    # queued, never inside each other
+    spans = sorted((o["position"][2] - o["size"][2] / 2, o["position"][2] + o["size"][2] / 2)
+                   for o in (by["bus"], by["traffic_1"], by["traffic_2"]))
+    assert all(b[0] - a[1] >= 0.79 for a, b in zip(spans, spans[1:]))
+
+
+def test_lane_words():
+    from app.services.street_layout import lanes_from_words
+
+    assert lanes_from_words("two lanes each way and parked cars")[:2] == (4, True)
+    assert lanes_from_words("a one-way street with 3 lanes")[0] == 3
+    assert lanes_from_words("a quiet lane in a village")[0] is None
+
+
+def test_a_correction_that_lost_its_first_shot_and_doubled_the_cast_is_repaired():
+    from app.models.director import Script
+    from app.services.script_repair import repair
+
+    road = _road(count=4, style="parking")
+    bus = _car("bus_moving", "Moving Bus", 4.95, 11.05, (2.55, 3.2, 12), rot=-180)
+    ahead = _car("traffic_1", "Traffic Car 1", 4.95, 2.0, rot=-180)
+    runner = "Young adult, athletic, red running gear."
+    script = Script.model_validate({
+        "actors": [{"id": "a", "description": runner}, {"id": "runner_1", "description": runner},
+                   {"id": "bus_moving", "kind": "vehicle", "replaces": "bus_moving", "start": [4.95, 11.05], "facing": 180}],
+        "actions": [{"actor": "runner_1", "type": "run_to", "at": [0, -10]}],
+        "shots": [{"start": 0, "end": 0, "size": "extreme_wide", "beat": "Show the bus in the jam and the cross street."},
+                  {"start": 0, "end": 4, "size": "full", "beat": "Runner 1 sprints."},
+                  {"start": 4, "end": 8, "size": "medium", "beat": "The runners reach the corner."}]})
+    out = repair(script, [road, bus, ahead], "Bus: moves slowly in the right lane, boxed in by bumper-to-bumper traffic.", 20)
+    assert [a.id for a in out.actors if a.kind == "person"] == ["runner_1"]  # cast once
+    assert [(s.start, s.end) for s in out.shots] == [(0.0, 4.0), (4.0, 8.0), (8.0, 12.0)]  # shot 1 is on screen
+    assert out.shots[0].subject == "bus_moving" and out.shots[1].subject == "runner_1"
+    drives = {x.actor: x for x in out.actions if x.type == "drive_to"}
+    assert set(drives) == {"bus_moving", "traffic_1"} and drives["bus_moving"].speed == "slow"
+    # the bus faces and drives the way its lane goes (-z here), and the car ahead moves just as far with it
+    assert drives["bus_moving"].at[1] < 11.05 and abs(drives["bus_moving"].at[0] - 4.95) < 0.01
+    assert abs((11.05 - drives["bus_moving"].at[1]) - (2.0 - drives["traffic_1"].at[1])) < 0.01
+    assert next(a for a in out.actors if a.id == "bus_moving").facing == 0.0

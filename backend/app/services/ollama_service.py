@@ -8,8 +8,9 @@ import httpx
 from pydantic import ValidationError
 
 from app.core.config import settings
-from app.models.scene import SceneLight, SceneSpec, ollama_json_schema
+from app.models.scene import SceneLight, SceneObject, SceneSpec, ollama_json_schema
 from app.services.scene_prompt import CRITIC_PROMPT, DESCRIBE_PROMPT, EDITOR_RULES, SYSTEM_PROMPT, build_user_message
+from app.services.street_layout import tidy_streets
 
 CRITIC_SCHEMA = {
     "type": "object",
@@ -334,7 +335,7 @@ class OllamaService:
             "who are animated separately; nothing that is only painted on the ground, such as lane markings). "
             "For each give its typical real size in metres [width, height, depth], how many, the closest shape "
             f"from: {', '.join(kinds)}, and where as seen from the camera: side left/right/middle/any, distance "
-            "near/middle/far/any, surface " + ("raised (a sidewalk, kerb, stage or platform)/ground/any" if has_raised
+            "near/middle/far/any, surface " + ("raised (a sidewalk, curb, stage or platform)/ground/any" if has_raised
                                                else "ground/any")
             + ". At most 8 entries. If nothing is missing reply with an empty list.\n\nDESCRIPTION: " + prompt.strip()
         )
@@ -412,7 +413,7 @@ class OllamaService:
                 spec = SceneSpec.model_validate(_extract_json(raw))
                 if not spec.objects:
                     raise ValueError("the scene has no objects")
-                return _finalise(spec)
+                return _tidy(_finalise(spec), f"{prompt} {instructions}")
             except (ValueError, ValidationError) as e:
                 last_err = str(e)
                 log.warning("Scene parse failed (attempt %d): %s", attempt + 1, last_err)
@@ -457,6 +458,14 @@ def _extract_json(raw: str) -> dict:
     if start < 0 or end < 0:
         raise ValueError("no JSON object in the reply")
     return json.loads(raw[start : end + 1])
+
+
+def _tidy(spec: SceneSpec, text: str) -> SceneSpec:
+    """Streets the model built: lanes as the user's words say, vehicles in lanes, no stray strips (any street)."""
+    objects, _notes = tidy_streets([o.model_dump() for o in spec.objects], text)
+    if not any(o.kind == "road" for o in spec.objects):
+        return spec
+    return spec.model_copy(update={"objects": [SceneObject.model_validate(o) for o in objects]})
 
 
 def _finalise(spec: SceneSpec) -> SceneSpec:

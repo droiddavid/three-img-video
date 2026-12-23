@@ -72,17 +72,21 @@ WALKABLE BUILDINGS (stone colour in color, roof colour in secondary_color)
   Use these to compose fortifications the castle kind does not cover.
 - house: cottage or hut with a pitched roof, door and windows.
 STREETS AND TRAFFIC
-- road: a street with lane markings, kerbs and raised pavements (sidewalks) on both sides. It runs along its own z axis
-  (rotate it with rotation y). size = [total width INCLUDING both pavements, kerb height ~0.15, length].
+- road: a street with lane markings, curbs and raised sidewalks on both sides. It runs along its own z axis
+  (rotate it with rotation y). size = [total width INCLUDING both sidewalks, curb height ~0.15, length].
   count = number of driving lanes (split half each way). style: add "parking" for a parked-car lane on each side,
   "one_way" for one-way traffic, "left_hand" where traffic keeps left. Width = lanes x 3.3 m (+ 2 x 2.4 m parking)
-  + 2 x pavement width (2-5 m). Put things on the pavement (y = 0, gravity raises them onto the kerb).
+  + 2 x sidewalk width (2-5 m). Put things on the sidewalk (y = 0, gravity raises them onto the curb).
+  One road object is the whole street: do NOT add separate sidewalk, parking, curb or lane strips (it draws them).
+  A cross street, junction or intersection is a second road turned 90 degrees (rotation y 90) whose centre line
+  crosses the first: where roads cross, the junction opens up by itself. Stop a road at a junction for a T.
 - vehicle: a car, bus, van, truck, bike or tram standing on the stage (parked, waiting, in traffic). Its front faces
   its local +z, so rotation y turns it to face along its lane. size = [width, height, length] (car ~[1.85, 1.5, 4.5],
   bus ~[2.55, 3.2, 12], van ~[2, 2.4, 5.5], bike ~[0.6, 1.1, 1.8]). The label says what it is ("city bus", "red taxi").
-  Use one vehicle object per vehicle (or repeat_count/repeat_step for a row of parked cars) and line them up in lanes.
+  Use one vehicle object per vehicle (or repeat_count/repeat_step for a row of parked cars), each in the middle of a
+  lane, one behind another with a gap, never inside each other. A vehicle the description says moves is one object.
 - shelter: a roofed open shelter (bus stop, tram stop, kiosk frame) with a back panel and a bench, open at +z.
-  size about [3.5, 2.6, 1.6] for a bus stop; put it on the pavement facing the road.
+  size about [3.5, 2.6, 1.6] for a bus stop; put it on the sidewalk facing the road.
 INDOOR / ENCLOSED SPACES
 - floor, wall, ceiling, window, door, sofa, chair, table, bed, shelf, cabinet, lamp, plant, rug, picture, tv.
 - Layout convention: floor centred at [0, 0, 0]; back wall at z = -depth/2 (rotation 0), side walls at x = +-width/2

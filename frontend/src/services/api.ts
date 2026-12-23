@@ -113,8 +113,30 @@ export function errorText(e: unknown): string {
   const detail = ax?.response?.data?.detail;
   if (typeof detail === 'string') return detail;
   if (detail) return JSON.stringify(detail);
-  if (ax?.response?.status === 500 || ax?.code === 'ERR_BAD_RESPONSE') return 'Backend error (is it running on :8002?)';
+  const where = ax?.config?.url ? ` (${ax.config.method?.toUpperCase() ?? ''} ${ax.config.url})` : '';
+  if (!ax?.response && ax?.code === 'ERR_NETWORK') return `Could not reach the app's server${where}. Is the backend running on :8002?`;
+  if (ax?.response && ax.response.status >= 500) {
+    const data: unknown = ax.response.data;
+    const body = typeof data === 'string' ? data.slice(0, 200) : '';
+    return `The app's server had a problem${where}: ${ax.response.status} ${body || ax.response.statusText || ''}`.trim();
+  }
   return ax?.message ?? String(e);
+}
+
+/** Lost connections between the page and the server (not errors the server reports) are tried again. Only for
+ * requests that are safe to repeat. */
+async function retrying<T>(run: () => Promise<T>, tries = 3): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await run();
+    } catch (e) {
+      const ax = e as AxiosError<{ detail?: unknown }>;
+      const lost = !ax?.response ? ax?.code !== 'ERR_CANCELED' && ax?.code !== 'ECONNABORTED'
+        : ax.response.status >= 500 && !(ax.response.data && typeof ax.response.data === 'object' && 'detail' in ax.response.data);
+      if (!lost || i >= tries) throw e;
+      await new Promise((r) => setTimeout(r, 1000 * i));
+    }
+  }
 }
 
 export interface DirectorVideoOptions {
@@ -242,10 +264,10 @@ export const api = {
     form.append('kind', kind);
     form.append('first', String(first));
     frames.forEach((f, i) => form.append('frames', f, `${first + i}.jpg`));
-    return http.post(`/director/recordings/${id}/frames`, form, { timeout: 120_000 }).then((r) => r.data);
+    return retrying(() => http.post(`/director/recordings/${id}/frames`, form, { timeout: 120_000 }).then((r) => r.data));
   },
   directorFinish: (id: string) =>
-    http.post<{ id: string; videos: Record<string, string>; frames: number; fps: number }>(`/director/recordings/${id}/finish`, null, { timeout: 10 * 60_000 }).then((r) => r.data),
+    retrying(() => http.post<{ id: string; videos: Record<string, string>; frames: number; fps: number }>(`/director/recordings/${id}/finish`, null, { timeout: 10 * 60_000 }).then((r) => r.data)),
   directorVideoOptions: () => http.get<DirectorVideoOptions>('/director/video/options', { timeout: 60_000 }).then((r) => r.data),
   directorVideo: (args: {
     recordingId: string; refs: { file: Blob; for: string; label: string }[]; prompt: string; control: 'grey' | 'depth' | 'pose';

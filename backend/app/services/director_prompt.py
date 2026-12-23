@@ -5,6 +5,7 @@ import json
 import math
 
 from app.models.director import ACTION_TYPES, MAX_SHOT_S
+from app.services.street_layout import lanes_for_director
 
 ACTION_HELP = {
     "walk_to": "walk to a target object/actor or an 'at' floor point (stops next to it, facing it)",
@@ -73,53 +74,8 @@ def where_seen(x: float, z: float, view) -> str:
     return f"{lr}, {depth:.1f} m from camera"
 
 
-LANE_W, PARK_W = 3.3, 2.4  # same as frontend/src/three/street.ts
-
-
 def road_lanes(o: dict) -> list[dict]:
-    """Each lane of a road object, as a line on the floor the director can drive along (world x, z), and which way
-    its traffic goes. Mirrors the frontend road layout (street.ts roadLayout)."""
-    style = str(o.get("style") or "").lower()
-    try:
-        lanes = max(1, min(10, round(float(o.get("count") or 2))))
-    except (TypeError, ValueError):
-        lanes = 2
-    one_way = "one" in style and "way" in style or lanes == 1
-    parking = "park" in style
-    left_hand = "left" in style
-    half = (lanes * LANE_W + (2 * PARK_W if parking else 0)) / 2
-    pos, size = o["position"], o["size"]
-    a = math.radians(float((o.get("rotation") or [0, 0, 0])[1] or 0))
-    length = float(size[2])
-
-    def world(lx: float, lz: float) -> list[float]:
-        return [round(pos[0] + lx * math.cos(a) + lz * math.sin(a), 2), round(pos[2] - lx * math.sin(a) + lz * math.cos(a), 2)]
-
-    def runs(x: float) -> int:
-        return 1 if one_way else (1 if (x < 0) != left_hand else -1)
-
-    xs: list[tuple[float, bool]] = []
-    x = -half
-    if parking:
-        xs.append((x + PARK_W / 2, True))
-        x += PARK_W
-    for _ in range(lanes):
-        xs.append((x + LANE_W / 2, False))
-        x += LANE_W
-    if parking:
-        xs.append((x + PARK_W / 2, True))
-    out = []
-    for cx, parked in xs:
-        d = runs(cx if abs(cx) > 0.01 else -1)
-        same = [c for c, p in xs if not p and runs(c if abs(c) > 0.01 else -1) == d]
-        # count lanes from the driver's right-hand kerb: driving towards d, the right is -x*d (in road axes)
-        order = sorted(same, key=lambda c: c * d) if not parked else []
-        name = ("parking lane" if parked else
-                ("right lane" if order and cx == order[0] else "left lane" if order and cx == order[-1] else "middle lane")
-                if len(order) > 1 else "lane")
-        start, end = (-length / 2, length / 2) if d > 0 else (length / 2, -length / 2)
-        out.append({"lane": f"{name} ({'parked cars' if parked else 'traffic'})", "from": world(cx, start), "to": world(cx, end)})
-    return out
+    return lanes_for_director(o)
 
 
 def director_messages(instructions: str, objects: list[dict], floor: dict, camera: dict, current: dict | None,
@@ -164,6 +120,10 @@ def director_messages(instructions: str, objects: list[dict], floor: dict, camer
         f"- keep the whole film under about {max_seconds:.0f} seconds.\n"
         f"- {SHOT_HELP}\n"
         "- video_prompt: one paragraph for the video model about the place's look, light and mood. No camera words.\n"
+        "- If the directions ask to show part of the place that is not on the stage (not in scene_objects, and not a "
+        "person, vehicle or small prop you can add), do not pretend it is there: add a note in plain words, e.g. "
+        "'There is no cross street in the place yet. Add it in step 1 (Place) and build the place again.'\n"
+        "- Each shot covers its own time: start < end, and the next shot starts where this one ends.\n"
         "The user may be a child, a senior or a professional, and may give only one line: fill in what a good "
         "director would, but keep everything the user asked for, in the order they asked."
     )
@@ -181,7 +141,8 @@ def director_messages(instructions: str, objects: list[dict], floor: dict, camer
     if current:
         user["current_script"] = current
         user["note"] = ("The directions are a correction to the current script. Change only what they ask for and "
-                        "whatever has to change with it (timing, shots); keep everything else exactly as it is.")
+                        "whatever has to change with it (timing, shots); keep everything else exactly as it is. "
+                        "Keep the same cast with the same ids: never cast someone a second time.")
         if focus and focus.get("time") is not None:
             t = float(focus["time"])
             shot = focus.get("shot")

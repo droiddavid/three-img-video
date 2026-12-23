@@ -4,10 +4,11 @@ import type { SceneObject } from '../types/scene';
 /**
  * Roads and street furniture, for any town, city or country road the user describes.
  *
- * A road runs along its local z. size = [total width incl. pavements, kerb height, length].
+ * A road runs along its local z. size = [total width incl. sidewalks, curb height, length].
  * count = driving lanes (split half each way unless style says "one_way"); style may add "parking" (a parked-car
- * lane on each side) and "left_hand" (traffic keeps left). Whatever width is left over becomes raised pavements.
+ * lane on each side) and "left_hand" (traffic keeps left). Whatever width is left over becomes raised sidewalks.
  */
+const DEG = Math.PI / 180;
 export const LANE_W = 3.3;
 export const PARK_W = 2.4;
 /** The carriageway stands this far above the road's origin, so uneven ground never shows through it. */
@@ -21,8 +22,8 @@ export interface RoadLayout {
   leftHand: boolean;
   /** half width of the carriageway (driving + parking lanes), metres from the centre line */
   half: number;
-  pavement: number;
-  kerb: number;
+  sidewalk: number;
+  curb: number;
   /** each lane's centre (local x) and which way it runs along local z (+1 / -1), outermost first per side */
   laneList: { x: number; dir: 1 | -1; parked: boolean }[];
 }
@@ -34,8 +35,8 @@ export function roadLayout(o: SceneObject): RoadLayout {
   const parking = /park/.test(style);
   const leftHand = /left/.test(style);
   const half = (lanes * LANE_W + (parking ? 2 * PARK_W : 0)) / 2;
-  const kerb = Math.min(0.25, Math.max(0.1, o.size[1] || 0.15));
-  const pavement = Math.max(1.5, (o.size[0] - 2 * half) / 2);
+  const curb = Math.min(0.25, Math.max(0.1, o.size[1] || 0.15));
+  const sidewalk = Math.max(1.5, (o.size[0] - 2 * half) / 2);
   const laneList: RoadLayout['laneList'] = [];
   // right-hand traffic: facing +z, your right is -x, so the -x half runs +z
   const dirOf = (x: number): 1 | -1 => (oneWay ? 1 : ((x < 0) !== leftHand ? 1 : -1));
@@ -48,15 +49,54 @@ export function roadLayout(o: SceneObject): RoadLayout {
     x += LANE_W;
   }
   if (parking) laneList.push({ x: x + PARK_W / 2, dir: dirOf(x + PARK_W / 2), parked: true });
-  return { lanes, oneWay, parking, leftHand, half, pavement, kerb, laneList };
+  return { lanes, oneWay, parking, leftHand, half, sidewalk, curb, laneList };
 }
 
 function plain(color: string, rough = 0.95) {
   return new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: rough, metalness: 0 });
 }
 
-/** Asphalt with lane markings, kerbs and raised pavements on both sides. */
-export function buildRoad(o: SceneObject, g: THREE.Group) {
+/** Stretches of this road's local z where another road crosses it (its carriageway): no curb, sidewalk or lane
+ * line there, so the junction is open. Works for any angle; a road that stops short of this one is ignored. */
+export function crossings(o: SceneObject, roads: SceneObject[]): [number, number][] {
+  const a = (o.rotation[1] ?? 0) * DEG;
+  const len = o.size[2];
+  const out: [number, number][] = [];
+  for (const r of roads) {
+    if (r === o || r.id === o.id) continue;
+    const b = (r.rotation[1] ?? 0) * DEG;
+    const sin = Math.abs(Math.sin(b - a));
+    if (sin < 0.35) continue; // (nearly) parallel: not a junction
+    // where r's centre line meets o's centre line, in o's local z, and in r's local z
+    const ux = Math.sin(a), uz = Math.cos(a); // o runs along (ux, uz)
+    const vx = Math.sin(b), vz = Math.cos(b);
+    const dx = r.position[0] - o.position[0], dz = r.position[2] - o.position[2];
+    const den = ux * vz - uz * vx;
+    const t = (dx * vz - dz * vx) / den; // along o
+    const s = (dx * uz - dz * ux) / den; // along r (negated direction is fine: we only need |s|)
+    if (Math.abs(s) > r.size[2] / 2 + roadLayout(o).half + roadLayout(o).sidewalk) continue; // r doesn't reach o
+    if (Math.abs(t) > len / 2 + 1) continue;
+    const w = roadLayout(r).half / sin;
+    out.push([t - w, t + w]);
+  }
+  return out.sort((p, q) => p[0] - q[0]);
+}
+
+/** The parts of [z0, z1] outside the gaps. */
+function pieces(z0: number, z1: number, gaps: [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  let at = z0;
+  for (const [g0, g1] of gaps) {
+    if (g1 <= at || g0 >= z1) continue;
+    if (g0 > at) out.push([at, g0]);
+    at = Math.max(at, g1);
+  }
+  if (at < z1) out.push([at, z1]);
+  return out.filter(([p, q]) => q - p > 0.05);
+}
+
+/** Asphalt with lane markings, curbs and raised sidewalks on both sides, open where other roads cross. */
+export function buildRoad(o: SceneObject, g: THREE.Group, roads: SceneObject[] = []) {
   const L = roadLayout(o);
   const len = Math.max(2, o.size[2]);
   const asphalt = plain(o.color && o.color !== '#cccccc' ? o.color : '#3b3c3f');
@@ -69,19 +109,26 @@ export function buildRoad(o: SceneObject, g: THREE.Group) {
   road.receiveShadow = true;
   road.name = 'carriageway';
   g.add(road);
+  const gaps = crossings(o, roads);
+  const open = pieces(-len / 2, len / 2, gaps);
   for (const side of [-1, 1]) {
-    const pave = new THREE.Mesh(new THREE.BoxGeometry(L.pavement, ROAD_LIFT + L.kerb + SINK, len), paving);
-    pave.position.set(side * (L.half + L.pavement / 2), (ROAD_LIFT + L.kerb - SINK) / 2, 0);
-    pave.castShadow = pave.receiveShadow = true;
-    pave.name = side < 0 ? 'pavement_left' : 'pavement_right';
-    g.add(pave);
-    const kerbStone = new THREE.Mesh(new THREE.BoxGeometry(0.18, ROAD_LIFT + L.kerb + 0.01 + SINK, len), plain('#8c8a84'));
-    kerbStone.position.set(side * (L.half + 0.09), (ROAD_LIFT + L.kerb + 0.01 - SINK) / 2, 0);
-    g.add(kerbStone);
+    for (const [z0, z1] of open) {
+      const pave = new THREE.Mesh(new THREE.BoxGeometry(L.sidewalk, ROAD_LIFT + L.curb + SINK, z1 - z0), paving);
+      pave.position.set(side * (L.half + L.sidewalk / 2), (ROAD_LIFT + L.curb - SINK) / 2, (z0 + z1) / 2);
+      pave.castShadow = pave.receiveShadow = true;
+      pave.name = side < 0 ? 'sidewalk_left' : 'sidewalk_right';
+      g.add(pave);
+      const curbStone = new THREE.Mesh(new THREE.BoxGeometry(0.18, ROAD_LIFT + L.curb + 0.01 + SINK, z1 - z0), plain('#8c8a84'));
+      curbStone.position.set(side * (L.half + 0.09), (ROAD_LIFT + L.curb + 0.01 - SINK) / 2, (z0 + z1) / 2);
+      g.add(curbStone);
+    }
   }
 
   const y = ROAD_LIFT + 0.004;
-  const line = (x: number, w: number, m: THREE.Material, dash = 0, gap = 0, z0 = -len / 2, z1 = len / 2) => {
+  const line = (x: number, w: number, m: THREE.Material, dash = 0, gap = 0) => {
+    for (const [z0, z1] of open) stripe(x, w, m, dash, gap, z0, z1);
+  };
+  const stripe = (x: number, w: number, m: THREE.Material, dash: number, gap: number, z0: number, z1: number) => {
     if (!dash) {
       const s = new THREE.Mesh(new THREE.PlaneGeometry(w, z1 - z0).rotateX(-Math.PI / 2), m);
       s.position.set(x, y, (z0 + z1) / 2);
@@ -116,17 +163,22 @@ export function buildRoad(o: SceneObject, g: THREE.Group) {
       const geo = new THREE.PlaneGeometry(PARK_W * 0.8, 0.1).rotateX(-Math.PI / 2);
       const inst = new THREE.InstancedMesh(geo, white, Math.max(1, n));
       const mtx = new THREE.Matrix4();
-      for (let i = 0; i < n; i++) inst.setMatrixAt(i, mtx.makeTranslation(p.x, y, -len / 2 + 3 + i * 6));
-      inst.count = n;
+      let k = 0;
+      for (let i = 0; i < n; i++) {
+        const z = -len / 2 + 3 + i * 6;
+        if (gaps.some(([g0, g1]) => z > g0 - 0.5 && z < g1 + 0.5)) continue;
+        inst.setMatrixAt(k++, mtx.makeTranslation(p.x, y, z));
+      }
+      inst.count = k;
       g.add(inst);
     }
   }
 }
 
-/** Height of the road's surface above its origin at local x: the carriageway, or the kerb-high pavement. */
+/** Height of the road's surface above its origin at local x: the carriageway, or the curb-high sidewalk. */
 export function roadTop(o: SceneObject, lx: number) {
   const L = roadLayout(o);
-  return ROAD_LIFT + (Math.abs(lx) < L.half ? 0 : L.kerb);
+  return ROAD_LIFT + (Math.abs(lx) < L.half ? 0 : L.curb);
 }
 
 /** A roofed open shelter (bus stop, tram stop, market stall frame...): back panel, roof, posts, a bench. */

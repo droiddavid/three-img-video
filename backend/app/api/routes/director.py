@@ -17,6 +17,7 @@ from app.core.files import media_url, new_name
 from app.models.director import GUIDE_COLOURS, Script, cast_scene_vehicles, missing_actions, script_schema
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
 from app.services import auto_refs, shot_list
+from app.services.script_repair import repair
 from app.services.comfyui_workflows import (
     TXT2IMG_NEGATIVE,
     h3_control_video_workflow,
@@ -89,14 +90,16 @@ async def plan(req: PlanRequest):
                 continue
             if missing and best is not None and len(missing_actions(req.instructions, best)) < len(missing):
                 script = best
-            out = cast_scene_vehicles(script, objects, f"{req.place} {req.instructions}").validated(ids)
+            out = repair(cast_scene_vehicles(script, objects, f"{req.place} {req.instructions}"), objects,
+                         f"{req.place}\n{req.instructions}", req.max_seconds).validated(ids)
             left = missing_actions(req.instructions, out)
             if left:
                 out = out.model_copy(update={"notes": out.notes + ["The directions mention " + ", ".join(left)
                                                                      + " but the script has no such action; add it in the editor."]})
             return out.model_dump()
         if best is not None:
-            return cast_scene_vehicles(best, objects, f"{req.place} {req.instructions}").validated(ids).model_dump()
+            return repair(cast_scene_vehicles(best, objects, f"{req.place} {req.instructions}"), objects,
+                          f"{req.place}\n{req.instructions}", req.max_seconds).validated(ids).model_dump()
         raise OllamaError(f"The model did not return a usable script: {last}")
 
     try:

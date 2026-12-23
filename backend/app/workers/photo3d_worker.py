@@ -325,7 +325,7 @@ def find_structure(points: np.ndarray, valid: np.ndarray, labels: np.ndarray, rn
         out["floor"] = (fl[0], fl[1])
         up = fl[0]
         rest = p[~fl[2]]
-        # tighten the floor: noise grows with distance, so a fixed band either misses far ground or swallows a kerb
+        # tighten the floor: noise grows with distance, so a fixed band either misses far ground or swallows a curb
         dist = np.linalg.norm(p, axis=1)
         n0, d0 = fl[0], fl[1]
         for _ in range(2):
@@ -342,9 +342,9 @@ def find_structure(points: np.ndarray, valid: np.ndarray, labels: np.ndarray, rn
             up = n0
         band = np.abs(p @ up + out["floor"][1]) < 0.015 + 0.003 * dist
         rest_all = p[~(band | fl[2])]  # for walls and ceiling: no floor at all
-        rest = p[~band]  # for other ground levels: a kerb can be inside the rough floor band
+        rest = p[~band]  # for other ground levels: a curb can be inside the rough floor band
         d0 = out["floor"][1]
-        # other ground levels parallel to the floor: sidewalks and kerbs, a raised stage, a step down to a patio.
+        # other ground levels parallel to the floor: sidewalks and curbs, a raised stage, a step down to a patio.
         # Actors step up and down between them, so each is its own walkable surface at its own height.
         hgt = rest @ up + d0  # height above the floor
         near = np.linalg.norm(rest, axis=1)

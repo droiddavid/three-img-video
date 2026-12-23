@@ -171,7 +171,7 @@ def test_street_has_road_and_raised_sidewalks(tmp_path, monkeypatch):
     road = _verts(tmp_path / "out", objs["floor"])
     assert np.abs(road[:, 1]).max() < 1e-3
     side = _verts(tmp_path / "out", objs["floor_2"])
-    assert abs(np.median(side[:, 1]) - 0.15) < 0.05  # the kerb height
+    assert abs(np.median(side[:, 1]) - 0.15) < 0.05  # the curb height
     assert (np.abs(side[:, 0]) > 3).mean() > 0.9  # only where the sidewalk is, not over the road
     bus = objs["box"]
     assert abs(bus["position"][0] - 2.25) < 0.4 and bus["size"][1] > 2.5

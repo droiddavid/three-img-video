@@ -11,6 +11,8 @@ const WALK = 1.25; // m/s
 const RUN = 3.0;
 const DRIVE = 9.0; // a car in town, about 32 km/h
 const PACE = { slow: 0.6, normal: 1, fast: 1.5 } as const;
+/** Vehicles: 'slow' is crawling traffic (about 8 km/h). Same numbers as backend services/script_repair.py. */
+const VPACE = { slow: 0.25, normal: 1, fast: 1.6 } as const;
 /** Size of a vehicle when the script gives none: an ordinary car. */
 export const CAR: [number, number, number] = [1.85, 1.5, 4.5];
 const DEFAULT_DUR: Partial<Record<ActionType, number>> = {
@@ -529,7 +531,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
   for (const a of script.actions) {
     const s = states.get(a.actor);
     if (!s) continue;
-    pace = PACE[a.speed ?? 'normal'] ?? 1;
+    pace = (vehicles.has(a.actor) ? VPACE : PACE)[a.speed ?? 'normal'] ?? 1;
     if (vehicles.has(a.actor)) {
       if (a.start != null && a.start > s.t) push(a.actor, base(s, s.t, a.start - s.t, 'idle'));
       const p = where(a.target ?? null, a.at ?? null);

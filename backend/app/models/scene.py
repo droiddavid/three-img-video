@@ -18,7 +18,7 @@ ObjectKind = Literal[
     "terrain", "water", "rock", "tree", "bush", "forest", "path",
     # buildings (procedural, detailed)
     "castle", "keep", "tower", "castle_wall", "gatehouse", "house",
-    # streets (procedural): a road with lanes, kerbs and pavements; a roofed shelter; a parked or standing vehicle
+    # streets (procedural): a road with lanes, curbs and sidewalks; a roofed shelter; a parked or standing vehicle
     "road", "shelter", "vehicle",
     # primitives
     "box", "sphere", "cylinder", "cone", "torus", "plane",

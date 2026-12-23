@@ -193,7 +193,7 @@ class ShotSpec(BaseModel):
 
 class Script(BaseModel):
     title: str = "Untitled scene"
-    actors: list[Actor] = Field(default_factory=list, max_length=8)
+    actors: list[Actor] = Field(default_factory=list, max_length=16)
     actions: list[Action] = Field(default_factory=list, max_length=80)
     props: list[Prop] = Field(default_factory=list, max_length=12)
     camera: Shot = Field(default_factory=Shot)  # older scripts: one camera move for the whole film

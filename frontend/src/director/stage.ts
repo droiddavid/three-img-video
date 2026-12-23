@@ -143,7 +143,7 @@ export class Stage {
     }
     for (const [id, m] of this.actors) {
       const f = evaluate(plan, id, t);
-      // walking: follow the ground's own height (a kerb, a step, a raised stage measured from a photo)
+      // walking: follow the ground's own height (a curb, a step, a raised stage measured from a photo)
       const y = f.grounded ? this.groundAt(f.x, f.z, f.y) : f.y;
       m.root.position.set(f.x, y, f.z);
       m.root.rotation.set(0, f.yaw, 0);
