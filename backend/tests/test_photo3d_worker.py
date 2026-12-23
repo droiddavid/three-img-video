@@ -58,7 +58,7 @@ def _verts(out, o):
     return raw + np.array(o["position"])
 
 
-def _run(tmp_path, monkeypatch, pts, lab, img, k, labels='["box", "wall"]'):
+def _run(tmp_path, monkeypatch, pts, lab, img, k, labels='["box", "wall"]', proxies="{}"):
     Image.fromarray(img).save(tmp_path / "in.png")
     monkeypatch.setattr(W, "measure", lambda image, args, device: {"points": pts, "mask": np.isfinite(pts).all(-1), "intrinsics": k})
     monkeypatch.setattr(W, "device_name", lambda r: "cpu")
@@ -67,7 +67,7 @@ def _run(tmp_path, monkeypatch, pts, lab, img, k, labels='["box", "wall"]'):
     a = types.SimpleNamespace(image=str(tmp_path / "in.png"), out=str(tmp_path / "out"), labels=labels, device="cpu",
                               moge="", detector="", segmenter="", max_side=1024, mesh_side=200, texture_side=512,
                               resolution_level=9, depth_tol=0.04, min_facing=0.12, box_threshold=.3, text_threshold=.25,
-                              max_objects=40, max_faces=60000)
+                              max_objects=40, max_faces=60000, proxies=proxies)
     return W.build_scene(a)
 
 
@@ -175,3 +175,15 @@ def test_street_has_road_and_raised_sidewalks(tmp_path, monkeypatch):
     assert (np.abs(side[:, 0]) > 3).mean() > 0.9  # only where the sidewalk is, not over the road
     bus = objs["box"]
     assert abs(bus["position"][0] - 2.25) < 0.4 and bus["size"][1] > 2.5
+
+
+def test_bus_body_reaches_its_real_length(tmp_path, monkeypatch):
+    """Only the bus's back and part of a side are in the photo; its body is the real bus, lined up with them."""
+    pts, lab, img, k = _street()
+    res = _run(tmp_path, monkeypatch, pts, lab, img, k, proxies=json.dumps({"box": {"size": [2.5, 3.2, 12.0], "shape": "box"}}))
+    body = next(o for o in res["objects"] if o["id"] == "box_body")
+    assert body["kind"] == "box"
+    size = sorted(body["size"][::2])
+    assert 2.2 < size[0] < 2.8 and 11 < size[1] < 12.5, body
+    assert abs(body["position"][0] - 2.25) < 0.4 and -13.5 < body["position"][2] < -10.5, body
+    assert 2.9 < body["size"][1] < 3.3

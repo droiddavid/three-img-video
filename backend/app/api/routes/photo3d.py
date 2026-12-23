@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import shutil
 import time
 
 import httpx
@@ -12,6 +13,7 @@ from app.core.config import settings
 from app.core.files import media_url, new_name
 from app.models.scene import SceneSpec
 from app.services import photo3d_service as p3d
+from app.services import stage_fill
 from app.services.comfyui_service import ComfyUIError, ComfyUIService
 from app.services.ollama_service import OllamaError, OllamaService
 
@@ -90,7 +92,14 @@ async def photo_to_3d(
                                                   on_progress=jobs.progress_hook(job, started, pct=3))
             except OllamaError as e:
                 notes.append(f"Could not name the objects ({e}); only the room was measured.")
-            await ollama.unload(model or None)
+        proxies: dict = {}
+        if names:
+            prog("looking up the real sizes of the objects (Ollama)", 4)
+            try:
+                proxies = await ollama.object_proxies(names, model or None)
+            except (OllamaError, httpx.HTTPError) as e:
+                notes.append(f"Could not look up real object sizes ({e}); hidden sides are estimated from the photo.")
+        await ollama.unload(model or None)
         comfy = ComfyUIService()
         await comfy.free_memory()
 
@@ -98,12 +107,32 @@ async def photo_to_3d(
             span = 65 if full3d else 90
             prog(ev.get("step", ""), 5 + span * float(ev.get("pct") or 0) / 100, ev.get("detail", ""))
 
-        res = await p3d.run_worker([
-            "scene", "--image", str(src), "--out", str(work), "--labels", json.dumps(names),
-            "--moge", settings.photo3d_moge_model, "--detector", settings.photo3d_detector,
-            "--segmenter", settings.photo3d_segmenter, "--max-side", str(settings.photo3d_max_side),
-            "--mesh-side", str(settings.photo3d_mesh_side),
-        ], job, on_scene)
+        def scene_args(out_dir, extra: list[str]) -> list[str]:
+            return [
+                "scene", "--image", str(src), "--out", str(out_dir), "--labels", json.dumps(names),
+                "--moge", settings.photo3d_moge_model, "--detector", settings.photo3d_detector,
+                "--segmenter", settings.photo3d_segmenter, "--max-side", str(settings.photo3d_max_side),
+                "--mesh-side", str(settings.photo3d_mesh_side), "--proxies", json.dumps(proxies), *extra,
+            ]
+
+        res = await p3d.run_worker(scene_args(work, []), job, on_scene)
+        # check the stage against the photo; if things the photo shows were missed, look again more eagerly
+        q = res.get("quality") or {}
+        if q and q.get("score", 10) < 8 and q.get("missing"):
+            prog(f"checking against the photo: {q.get('score')}/10, looking again for " + ", ".join(q["missing"][:6]), 5)
+            retry_dir = work / "retry"
+            try:
+                res2 = await p3d.run_worker(scene_args(retry_dir, ["--box-threshold", "0.2", "--text-threshold", "0.18"]),
+                                            job, on_scene)
+            except p3d.Photo3DError as e:
+                notes.append(f"A second, more eager look failed ({e}).")
+                res2 = None
+            if res2 and (res2.get("quality") or {}).get("score", 0) > q.get("score", 0):
+                for sub in ("mesh", "work"):  # the better pass becomes the scene
+                    shutil.rmtree(work / sub, ignore_errors=True)
+                    shutil.move(str(retry_dir / sub), str(work / sub))
+                res = res2
+            shutil.rmtree(retry_dir, ignore_errors=True)
 
         # paint the objects out of the photo for the floor/wall/ceiling texture (keeps the quick fill if this fails)
         if (await comfy.status())["online"]:
@@ -141,6 +170,23 @@ async def photo_to_3d(
                          position=fit["position"], size=fit["size"])
                 upgraded.append({"id": o["id"], "fit_error_m": fit["fit_error_m"]})
             await comfy.free_memory()
+        # what the text says is there but the photo doesn't show, on the measured ground where the text says
+        if prompt.strip():
+            prog("adding what your text describes but the photo doesn't show (Ollama)", 97)
+            try:
+                found_now = sorted({o["label"] for o in res["objects"] if o.get("group") == "objects"})
+                has_raised = any(o.get("label") == "floor" and o.get("id") != "floor" for o in res["objects"])
+                adds = await ollama.stage_additions(prompt, found_now, has_raised, model or None)
+                extra, fill_notes = stage_fill.place_additions(res["objects"], adds)
+                res["objects"] += extra
+                notes.extend(fill_notes)
+                if extra:
+                    notes.append("Added from your text: " + ", ".join(sorted({e["label"] for e in extra})) + ".")
+            except (OllamaError, httpx.HTTPError) as e:
+                notes.append(f"Could not read the text for missing things ({e}).")
+            await ollama.unload(model or None)
+        whole = {u["id"] for u in upgraded}  # a full 3D model is already the whole object: drop its stand-in body
+        res["objects"] = [o for o in res["objects"] if o.get("body_of") not in whole]
         return {"res": res, "names": names, "notes": notes, "upgraded": upgraded}
 
     try:
@@ -165,7 +211,18 @@ async def photo_to_3d(
         o.pop("photo_texture_url", None)
         objects.append(o)
     found = res.get("found", [])
-    plan = [
+    q = res.get("quality") or {}
+    plan = []
+    if q:
+        line = (f"Match with the photo: {q['score']}/10 (ground {'found' if q.get('floor') else 'NOT found'}"
+                + (f", {q['levels']} raised level(s) such as sidewalks" if q.get("levels") else "")
+                + f", {len(q.get('found', []))} of {len(q.get('found', [])) + len(q.get('missing', []))} named kinds of thing found).")
+        if q["score"] < 6:
+            line = "WARNING: poor match. " + line + " Try a clearer, less cluttered photo, or name the things in the prompt."
+        plan.append(line)
+        if q.get("missing"):
+            plan.append("Not found in the photo: " + ", ".join(q["missing"]) + ".")
+    plan += [
         f"Measured the photo with MoGe-2: camera {res['camera_height']} m above the floor, "
         f"field of view {res['camera']['fov']}° (vertical).",
         f"Found {len(found)} objects: " + (", ".join(sorted({f['label'] for f in found})) or "none") + ".",

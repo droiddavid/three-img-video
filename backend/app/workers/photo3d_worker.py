@@ -631,6 +631,11 @@ def build_scene(args) -> dict:
     orig_np = np.asarray(original)
 
     result_objects: list[dict] = []
+    bodies: list[dict] = []
+    try:
+        proxies = {str(k).lower(): v for k, v in json.loads(getattr(args, "proxies", "{}") or "{}").items()}
+    except ValueError:
+        proxies = {}
     mesh_items = [(li, it) for li, it in enumerate(all_items, start=1) if it["label"] not in STRUCTURE or it["id"] == "background"]
     for li, item in mesh_items:
         made = item_mesh(lab_g == li, ok_g & ~edge, z_g, ray_g, tol, args.min_facing)
@@ -669,6 +674,10 @@ def build_scene(args) -> dict:
         if item["label"] not in STRUCTURE:
             # kept for "full 3D": the measured points and a cut-out of the object
             wp = world[pix]
+            body = proxy_body(name, item["label"], wp, np.array([0.0, 0.0]), proxies.get(item["label"]),
+                              result_objects[-1]["color"])
+            if body:
+                bodies.append(body)
             if len(wp) > 20000:
                 wp = wp[rng.choice(len(wp), 20000, replace=False)]
             np.save(out_dir / "work" / f"{name}_points.npy", wp.astype(np.float32))
@@ -680,6 +689,7 @@ def build_scene(args) -> dict:
     hide = (label_map >= 1) & (label_map <= n_obj)
     room_texture(original, np.asarray(image), hide, out_dir)
     step("building floor, walls and ceiling", 85)
+    result_objects += bodies
     result_objects += room_sheets(structure, world, valid, depth, label_map, n_obj, rot, off, cam_h,
                                   (fx, fy, cx, cy), np.asarray(image), out_dir)
 
@@ -694,12 +704,105 @@ def build_scene(args) -> dict:
                "orig_width": w0, "orig_height": h0}, open(out_dir / "work" / "camera.json", "w"))
     np.save(out_dir / "work" / "depth.npy", np.where(np.isfinite(depth), depth, 0).astype(np.float16))
     image.save(out_dir / "work" / "image.png")
+    # --- how well the stage explains the photo (the backend shows it and retries when it is poor)
+    found_labels = {o["label"] for o in objects}
+    asked = [x for x in labels_in if x not in ("wall", "walls")]
+    lower = valid[2 * h // 3:]
+    lm_low = label_map[2 * h // 3:]
+    floors = [n_obj + 1 + i for i, s_ in enumerate(structure) if s_["label"] == "floor"]
+    ground_px = (np.isin(lm_low, floors) | ((lm_low >= 1) & (lm_low <= n_obj))) & lower
+    quality = {
+        "floor": "floor" in st,
+        "levels": len(st.get("levels", [])),
+        "found": sorted(found_labels),
+        "missing": [x for x in asked if x not in found_labels],
+        "found_ratio": round(len([x for x in asked if x in found_labels]) / len(asked), 3) if asked else 1.0,
+        "ground_share": round(float(ground_px.sum() / max(1, lower.sum())), 3),
+        "camera_height_ok": bool(0.2 < cam_h < 60),
+    }
+    quality["score"] = round(10 * (0.4 * quality["floor"] * quality["camera_height_ok"] + 0.4 * quality["found_ratio"]
+                                   + 0.2 * quality["ground_share"]), 1)
     step("done", 100)
     return {
+        "quality": quality,
         "camera": camera, "fov_x": round(fov_x, 2), "objects": result_objects,
         "found": [{"id": o["id"], "label": o["label"], "score": round(o["score"], 3)} for o in objects],
         "structure": [x["id"] for x in structure], "floor_found": "floor" in st, "camera_height": round(cam_h, 3),
         "labels_asked": labels_in,
+    }
+
+
+def proxy_body(name: str, label: str, wp: np.ndarray, cam_xz: np.ndarray, typical: dict | None,
+               colour: str) -> dict | None:
+    """The whole object, not just the side the photo saw: a simple solid (box, cylinder, tree...) as big as the
+    thing really is, lined up with the measured part and reaching away from the camera into the hidden side.
+    This is what actors bump into and what a moving camera sees from behind. typical = {"size": [w, h, d],
+    "shape": ...} from the language model; without it the hidden side is estimated from the visible one."""
+    if len(wp) < 20:
+        return None
+    xz = wp[:, [0, 2]].astype(np.float64)
+    c = xz.mean(0)
+    if not np.all(np.isfinite(c)):
+        return None
+    # heading: the tightest rectangle round the measured footprint (a bus's back and side give a corner, which
+    # a principal axis would split down the middle)
+    q = xz - c
+    if len(q) > 4000:
+        q = q[np.random.default_rng(0).choice(len(q), 4000, replace=False)]
+    best = None
+    for deg in range(0, 180, 1):
+        t = math.radians(deg)
+        u = np.array([math.cos(t), math.sin(t)])
+        v = np.array([-u[1], u[0]])
+        pu, pv = q @ u, q @ v
+        area = float(np.ptp(np.percentile(pu, [2, 98])) * np.ptp(np.percentile(pv, [2, 98])))
+        if best is None or area < best[0] - 1e-9:
+            best = (area, u, v)
+    a, b = best[1], best[2]
+    if np.ptp(np.percentile(q @ b, [2, 98])) > np.ptp(np.percentile(q @ a, [2, 98])):
+        a, b = b, -a  # a = the longer measured side
+    pa, pb = (xz - c) @ a, (xz - c) @ b
+    # near pixels outnumber far ones many times over, so trim only the very ends
+    a0, a1 = np.percentile(pa, [0.3, 99.7])
+    b0, b1 = np.percentile(pb, [0.3, 99.7])
+    ea, eb = float(a1 - a0), float(b1 - b0)
+    y0, y1 = np.percentile(wp[:, 1], [1, 99])
+    hgt = float(y1 - max(0.0, y0)) if y1 > 0 else float(y1 - y0)
+    if typical:
+        tw, th, td = (float(x) for x in typical["size"])
+        long_t, short_t = max(tw, td), min(tw, td)
+        if eb < 0.5 * short_t:  # only one face of it was seen
+            if abs(ea - long_t) < abs(ea - short_t):
+                A, B = max(ea, long_t), short_t  # its long side faces the camera
+            else:
+                A, B = max(ea, short_t), long_t  # its end faces the camera: it reaches away
+        else:
+            A, B = (max(ea, long_t), max(eb, short_t)) if ea >= eb else (max(ea, short_t), max(eb, long_t))
+        hgt = max(hgt, 0.6 * th)
+        shape = typical.get("shape") or "box"
+    else:
+        A, B = ea, max(eb, 0.5 * min(ea, 2.0))
+        shape = "box"
+    # grow from the seen face away from the camera, not towards it
+    cb = (cam_xz - c) @ b
+    if B > eb + 1e-3:
+        if cb < (b0 + b1) / 2:  # camera on the low side: the hidden part lies towards +b
+            b0, b1 = b0, b0 + B
+        else:
+            b0, b1 = b1 - B, b1
+    if A > ea + 1e-3:
+        mid = (a0 + a1) / 2
+        a0, a1 = mid - A / 2, mid + A / 2
+    centre = c + a * (a0 + a1) / 2 + b * (b0 + b1) / 2
+    yaw = math.degrees(math.atan2(-a[1], a[0]))  # three.js: rotating by yaw about y takes local x onto a
+    shrink = 0.96  # just inside the photo mesh, so the photo stays what you see from the camera
+    return {
+        "id": f"{name}_body", "label": label, "group": "objects", "kind": shape,
+        "position": [round(float(centre[0]), 4), round(float(max(0.0, y0)) if y0 > -0.3 else float(y0), 4),
+                     round(float(centre[1]), 4)],
+        "rotation": [0, round(yaw, 2), 0],
+        "size": [round(A * shrink, 4), round(hgt * shrink, 4), round(B * shrink, 4)],
+        "color": colour, "body_of": name,
     }
 
 
@@ -1085,6 +1188,7 @@ def main() -> None:
     ap.add_argument("--text-threshold", type=float, default=0.25)
     ap.add_argument("--max-objects", type=int, default=40)
     ap.add_argument("--max-faces", type=int, default=60000)
+    ap.add_argument("--proxies", default="{}")
     args = ap.parse_args()
     started = time.time()
     try:

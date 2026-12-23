@@ -213,7 +213,7 @@ _NOT_FURNITURE = ("window", "door", "curtain", "blind", "light", "pendant", "cha
 
 def full3d_candidate(o: dict) -> bool:
     """Furniture-like: stands on the floor, has some bulk, and isn't part of the building."""
-    if o.get("group") != "objects":
+    if o.get("group") != "objects" or o.get("body_of"):  # not the solid "body" stand-ins
         return False
     label = str(o.get("label", "")).lower()
     if any(w in label.replace("-", " ").split() for w in _NOT_FURNITURE):

@@ -286,6 +286,72 @@ class OllamaService:
         )
         return text.strip()
 
+    async def object_proxies(self, names: list[str], model: str | None = None) -> dict[str, dict]:
+        """For each kind of thing found in a photo: its typical real-world size and the closest simple 3D shape.
+        A photo only shows an object's near side; this is how far it really reaches (a bus seen from behind is
+        still 12 m long), so actors bump into the whole thing and the camera can move around it."""
+        if not names:
+            return {}
+        kinds = ["box", "cylinder", "sphere", "cone", "tree", "bush", "rock", "plant", "chair", "table", "sofa",
+                 "bed", "shelf", "cabinet", "lamp", "house", "tower", "wall"]
+        ask = (
+            "For each kind of object below give its typical real-world size in metres as [width, height, depth] "
+            "(depth = front to back; for vehicles depth is the length) and the closest simple 3D shape from this "
+            f"list: {', '.join(kinds)}. Use box for vehicles, buildings and machines, cylinder for people, posts "
+            "and poles. Reply as JSON: {\"objects\": [{\"name\": ..., \"size\": [w, h, d], \"shape\": ...}]}.\n\n"
+            "OBJECTS: " + ", ".join(names)
+        )
+        raw = await self.chat(
+            [{"role": "user", "content": ask}], model=model, step="looking up real sizes", num_predict=1200,
+            fmt={"type": "object", "properties": {"objects": {"type": "array", "items": {
+                "type": "object", "properties": {
+                    "name": {"type": "string"}, "shape": {"type": "string", "enum": kinds},
+                    "size": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}},
+                "required": ["name", "size", "shape"]}}}, "required": ["objects"]},
+        )
+        out: dict[str, dict] = {}
+        for o in _extract_json(raw).get("objects") or []:
+            try:
+                name = " ".join(str(o["name"]).lower().replace("_", " ").split())
+                size = [float(x) for x in o["size"]][:3]
+            except (KeyError, TypeError, ValueError):
+                continue
+            if name in names and len(size) == 3 and all(0.02 <= x <= 200 for x in size):
+                out[name] = {"size": size, "shape": o.get("shape") if o.get("shape") in kinds else "box"}
+        return out
+
+    async def stage_additions(self, prompt: str, found: list[str], has_raised: bool, model: str | None = None) -> list[dict]:
+        """Physical things the user's text says are in the scene that the photo measurement did not find: what,
+        how big, how many and where in words, so they can be placed on the measured ground."""
+        if not prompt.strip():
+            return []
+        kinds = ["box", "cylinder", "sphere", "cone", "tree", "bush", "rock", "plant", "chair", "table", "sofa",
+                 "bed", "shelf", "cabinet", "lamp", "house", "tower", "wall"]
+        ask = (
+            "A 3D set was measured from a photo. It already has: " + (", ".join(found) or "nothing but the ground")
+            + ". The user's description of the scene is below. List the PHYSICAL, STATIC things the description "
+            "says are in the scene that are NOT in that list (props and set pieces only: no people or characters, "
+            "who are animated separately; nothing that is only painted on the ground, such as lane markings). "
+            "For each give its typical real size in metres [width, height, depth], how many, the closest shape "
+            f"from: {', '.join(kinds)}, and where as seen from the camera: side left/right/middle/any, distance "
+            "near/middle/far/any, surface " + ("raised (a sidewalk, kerb, stage or platform)/ground/any" if has_raised
+                                               else "ground/any")
+            + ". At most 8 entries. If nothing is missing reply with an empty list.\n\nDESCRIPTION: " + prompt.strip()
+        )
+        item = {"type": "object", "properties": {
+            "label": {"type": "string"}, "shape": {"type": "string", "enum": kinds},
+            "size": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            "count": {"type": "integer"}, "side": {"type": "string", "enum": ["left", "right", "middle", "any"]},
+            "distance": {"type": "string", "enum": ["near", "middle", "far", "any"]},
+            "surface": {"type": "string", "enum": ["raised", "ground", "any"]}},
+            "required": ["label", "shape", "size", "count", "side", "distance", "surface"]}
+        raw = await self.chat([{"role": "user", "content": ask}], model=model, step="reading your text for missing things",
+                              num_predict=1500, fmt={"type": "object", "properties": {"add": {"type": "array", "items": item}},
+                                                     "required": ["add"]})
+        found_set = {f.lower() for f in found}
+        return [a for a in (_extract_json(raw).get("add") or []) if isinstance(a, dict)
+                and str(a.get("label", "")).lower() not in found_set][:8]
+
     async def describe_person(self, image_b64: str, model: str | None = None) -> str:
         """One sentence on how the person in a character sheet looks, so the video prompt agrees with the picture."""
         ask = (
