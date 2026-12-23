@@ -30,6 +30,8 @@ export interface SceneHandle {
   snapshot: () => Promise<Blob>;
   /** Same view as a depth map (near = white, far = black), for a depth ControlNet. */
   depthPass: () => Promise<Blob>;
+  /** Back to the scene's own camera (for a measured photo: exactly where the photo was taken), no orbiting. */
+  photoView: () => void;
   /** Move the camera inside the room at eye level (and close the top with a ceiling) so captures read as a real interior. */
   eyeLevel: () => void;
   /** Orbit the camera once around the target and return JPEG frames. */
@@ -328,6 +330,20 @@ function SceneContent({ spec, buildKey, imageUrls, handleRef, onBuilt, instant, 
         } finally {
           hidden.forEach((o) => (o.visible = true));
         }
+      },
+      photoView: () => {
+        const c = controls.current;
+        if (c) {
+          c.autoRotate = false;
+          c.target.set(...spec.camera.target);
+        }
+        if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
+          (camera as THREE.PerspectiveCamera).fov = spec.camera.fov ?? 50;
+          camera.updateProjectionMatrix();
+        }
+        camera.position.set(...spec.camera.position);
+        camera.lookAt(...spec.camera.target);
+        c?.update();
       },
       eyeLevel: () => {
         const group = root.current;

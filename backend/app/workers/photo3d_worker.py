@@ -319,12 +319,55 @@ def find_structure(points: np.ndarray, valid: np.ndarray, labels: np.ndarray, rn
             return None
         return (n, d) if d > 0.25 else None  # at least 25 cm below the camera
 
-    out: dict = {"thresh": thresh, "walls": []}
+    out: dict = {"thresh": thresh, "walls": [], "levels": []}
     fl = ransac_plane(p, floor_ok, 400, thresh, rng)
     if fl is not None and fl[2].sum() >= 0.03 * len(p):
         out["floor"] = (fl[0], fl[1])
         up = fl[0]
         rest = p[~fl[2]]
+        # tighten the floor: noise grows with distance, so a fixed band either misses far ground or swallows a kerb
+        dist = np.linalg.norm(p, axis=1)
+        n0, d0 = fl[0], fl[1]
+        for _ in range(2):
+            band = np.abs(p @ n0 + d0) < 0.015 + 0.003 * dist
+            q = p[band]
+            if len(q) < 50:
+                break
+            cq = q.mean(0)
+            _, _, vt = np.linalg.svd(q - cq, full_matrices=False)
+            n1 = vt[-1] if vt[-1] @ n0 > 0 else -vt[-1]
+            n0, d0 = n1, -float(n1 @ cq)
+        if n0 @ cam_up > math.cos(math.radians(35)) and d0 > 0.25:
+            out["floor"] = (n0, d0)
+            up = n0
+        band = np.abs(p @ up + out["floor"][1]) < 0.015 + 0.003 * dist
+        rest_all = p[~(band | fl[2])]  # for walls and ceiling: no floor at all
+        rest = p[~band]  # for other ground levels: a kerb can be inside the rough floor band
+        d0 = out["floor"][1]
+        # other ground levels parallel to the floor: sidewalks and kerbs, a raised stage, a step down to a patio.
+        # Actors step up and down between them, so each is its own walkable surface at its own height.
+        hgt = rest @ up + d0  # height above the floor
+        near = np.linalg.norm(rest, axis=1)
+        sel = (np.abs(hgt) > 0.04) & (np.abs(hgt) < 0.6)
+        if sel.any():
+            bins = np.arange(-0.6, 0.6001, 0.02)
+            hist, _ = np.histogram(hgt[sel], bins)
+            for _ in range(3):
+                k = int(hist.argmax())
+                if hist[k] < 0.02 * len(p):
+                    break
+                c0 = (bins[k] + bins[k + 1]) / 2
+                m = sel & (np.abs(hgt - c0) < 0.02 + 0.002 * near)
+                hv = float(np.median(hgt[m]))
+                # a real level is flat over an area, not a thin slice of something upright
+                if m.sum() >= 0.02 * len(p) and d0 - hv > 0.25:
+                    out["levels"].append((up.copy(), d0 - hv))
+                    sel &= ~m
+                    hl = rest_all @ up + d0
+                    rest_all = rest_all[~(np.abs(hl - hv) < 0.02 + 0.002 * np.linalg.norm(rest_all, axis=1))]
+                lo_k, hi_k = max(0, k - 3), min(len(hist), k + 4)
+                hist[lo_k:hi_k] = 0
+        rest = rest_all
     else:
         up = cam_up
         rest = p
@@ -538,6 +581,8 @@ def build_scene(args) -> dict:
     planes: list[tuple[str, np.ndarray, float]] = []
     if "floor" in st:
         planes.append(("floor", *st["floor"]))
+    for i, (n, d) in enumerate(st.get("levels", [])):
+        planes.append((f"floor_{i + 2}", n, d))
     if "ceiling" in st:
         planes.append(("ceiling", *st["ceiling"]))
     for i, (n, d) in enumerate(st["walls"]):
@@ -770,14 +815,20 @@ def room_sheets(structure: list[dict], world: np.ndarray, valid: np.ndarray, dep
         if pix.sum() < 50:
             continue
         if s["label"] in ("floor", "ceiling"):
-            ext = hi - lo
+            if s["id"] != "floor" and s["label"] == "floor":
+                # a second ground level covers only where it was seen (a sidewalk, not the whole street)
+                lo2, hi2 = world[pix].min(0) - [0.3, 0, 0.3], world[pix].max(0) + [0.3, 0, 0.3]
+            else:
+                lo2, hi2 = lo, hi
+            ext = hi2 - lo2
             step_m = max(0.02, max(ext[0], ext[2]) / 160)
-            xs = np.linspace(lo[0], hi[0], max(2, int(ext[0] / step_m) + 1))
-            zs = np.linspace(lo[2], hi[2], max(2, int(ext[2] / step_m) + 1))
+            xs = np.linspace(lo2[0], hi2[0], max(2, int(ext[0] / step_m) + 1))
+            zs = np.linspace(lo2[2], hi2[2], max(2, int(ext[2] / step_m) + 1))
             X, Z = np.meshgrid(xs, zs)
-            if s["label"] == "floor":
+            if s["id"] == "floor":
                 Y = np.zeros_like(X)
             else:
+                # on the measured plane: n.(P - off) + d = 0
                 Y = cam_h - (d + n[0] * X + n[2] * Z) / (n[1] if abs(n[1]) > 1e-6 else -1.0)
             G = np.stack([X, Y, Z], -1)
         else:
@@ -798,8 +849,21 @@ def room_sheets(structure: list[dict], world: np.ndarray, valid: np.ndarray, dep
         # trim where it meets the other surfaces
         ok = np.ones(len(flat), bool)
         for s2, n2, d2 in planes:
-            if s2 is not s:
+            if s2 is not s and not (s["label"] == "floor" and s2["label"] == "floor"):  # ground levels don't cut each other
                 ok &= side(flat, n2, d2) > -0.05
+        if s["label"] == "floor" and s["id"] != "floor":
+            # keep the cells near where this level was actually measured
+            gx = np.clip(((world[pix][:, 0] - lo2[0]) / step_m).astype(int), 0, len(xs) - 1)
+            gz = np.clip(((world[pix][:, 2] - lo2[2]) / step_m).astype(int), 0, len(zs) - 1)
+            occ = np.zeros((len(zs), len(xs)), bool)
+            occ[gz, gx] = True
+            r = 2
+            pad = np.pad(occ, r)
+            grown = np.zeros_like(occ)
+            for dz in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    grown |= pad[r + dz: r + dz + occ.shape[0], r + dx: r + dx + occ.shape[1]]
+            ok &= grown.ravel()
         # project into the photo: texture coordinates, and openings the photo sees through
         cam = (flat - off) @ rot
         Zc = np.maximum(cam[:, 2], 0.05)

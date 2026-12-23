@@ -139,3 +139,12 @@ button.danger { border-color: #b04a3a; color: #ffb4a8; }
 .director .ref-row img { width: 44px; height: 44px; object-fit: cover; border-radius: 4px; }
 .director .ref-row select { flex: 1; min-width: 0; }
 .director .button-like { display: inline-block; padding: 5px 10px; border: 1px dashed #555b66; border-radius: 6px; cursor: pointer; font-size: 12px; margin: 4px 0; }
+
+/* measured stage: lay the photo over the stage from the photo's own camera */
+.photo-compare { position: absolute; top: 46px; right: 10px; z-index: 3; display: flex; gap: 8px; align-items: center; }
+.photo-compare button { margin: 0; padding: 4px 10px; }
+.photo-compare button.active { background: var(--accent, #e08a3a); color: #111; }
+.photo-compare input[type=range] { width: 110px; }
+.photo-overlay { position: absolute; top: 36px; left: 0; right: 0; bottom: 0; display: flex; justify-content: center;
+  align-items: center; overflow: hidden; pointer-events: none; z-index: 2; }
+.photo-overlay img { height: 100%; width: auto; max-width: none; }

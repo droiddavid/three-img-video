@@ -74,6 +74,8 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const pausedRef = useRef(false);
   const [photoBusy, setPhotoBusy] = useState(false);
+  const [overlay, setOverlay] = useState(false);
+  const [overlayOpacity, setOverlayOpacity] = useState(0.5);
   const [full3d, setFull3d] = useState(false);
   const [rounds, setRounds] = useState<RoundView[]>([]);
   const [bestRound, setBestRound] = useState<number | null>(null);
@@ -96,6 +98,8 @@ export default function App() {
   }, [images]);
 
   const imageUrls = useMemo(() => images.map((f) => URL.createObjectURL(f)), [images]);
+  /** The photo a measured stage was built from (its first image), for the overlay check. */
+  const measuredPhoto = record?.source === 'photo3d' ? imageUrls[0] ?? null : null;
   useEffect(() => () => imageUrls.forEach((u) => URL.revokeObjectURL(u)), [imageUrls]);
 
   const refreshStatus = useCallback(() => {
@@ -339,6 +343,11 @@ export default function App() {
   };
 
   const submit = async (input: PromptInput) => {
+    if (input.images.length && !input.refine) {
+      // A picture is measured, never guessed: depth, camera and every object come from the photo itself.
+      await buildFromPhoto({ image: input.images[0], prompt: input.prompt, model: input.model, full3d });
+      return;
+    }
     setStage('conceiving');
     setError(null);
     setLastPrompt(input.prompt);
@@ -479,6 +488,29 @@ export default function App() {
             builtResolve.current = null;
           }}
         />
+        {tab === 'stage' && measuredPhoto && (
+          <div className="photo-compare">
+            <button
+              className={overlay ? 'active' : ''}
+              title="Go to the photo's camera and lay the photo over the stage to check they line up"
+              onClick={() => {
+                if (!overlay) sceneRef.current?.photoView();
+                setOverlay(!overlay);
+              }}
+            >
+              {overlay ? 'Hide photo' : 'Compare with photo'}
+            </button>
+            {overlay && (
+              <input type="range" min={0} max={1} step={0.05} value={overlayOpacity} title="Photo opacity"
+                onChange={(e) => setOverlayOpacity(Number(e.target.value))} />
+            )}
+          </div>
+        )}
+        {tab === 'stage' && measuredPhoto && overlay && (
+          <div className="photo-overlay" style={{ opacity: overlayOpacity }}>
+            <img src={measuredPhoto} alt="" />
+          </div>
+        )}
         {tab === 'images' && (
           <ImagesTab
             batches={batches}

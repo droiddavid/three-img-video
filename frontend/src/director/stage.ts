@@ -42,10 +42,12 @@ export class Stage {
     if (this.scene === scene) return;
     this.group.removeFromParent();
     this.scene = scene;
+    this.groundCache.clear();
     scene.add(this.group);
   }
 
   async load(script: Script, objects: SceneObject[], camera?: { position: number[]; target: number[] } | null) {
+    this.groundCache.clear();
     this.restoreObjects();
     this.nav = await buildNav(objects);
     const heights = new Map(objects.map((o) => [o.id, { y: o.position[1], h: o.size[1] }]));
@@ -86,7 +88,9 @@ export class Stage {
     if (!plan) return;
     for (const [id, m] of this.actors) {
       const f = evaluate(plan, id, t);
-      m.root.position.set(f.x, f.y, f.z);
+      // walking: follow the ground's own height (a kerb, a step, a raised stage measured from a photo)
+      const y = f.grounded ? this.groundAt(f.x, f.z, f.y) : f.y;
+      m.root.position.set(f.x, y, f.z);
       m.root.rotation.set(0, f.yaw, 0);
       m.setPose(f.pose);
       if (f.grounded) m.ground();
@@ -100,6 +104,20 @@ export class Stage {
   }
 
   /** Top of the real geometry under (x, z), looking down from maxY (the actors and props don't count). */
+  private groundCache = new Map<string, number | null>();
+
+  /** Height of the walkable surface under (x, z) within half a metre of y (cached on a 10 cm grid). */
+  groundAt(x: number, z: number, y: number): number {
+    const key = `${Math.round(x * 10)},${Math.round(z * 10)},${Math.round(y * 4)}`;
+    let g = this.groundCache.get(key);
+    if (g === undefined) {
+      g = this.surfaceAt(x, z, y + 0.45);
+      if (this.groundCache.size > 50000) this.groundCache.clear();
+      this.groundCache.set(key, g);
+    }
+    return g != null && Math.abs(g - y) < 0.45 ? g : y;
+  }
+
   surfaceAt(x: number, z: number, maxY: number): number | null {
     if (!this.scene) return null;
     const ray = new THREE.Raycaster(new THREE.Vector3(x, maxY, z), new THREE.Vector3(0, -1, 0), 0, maxY + 0.01);

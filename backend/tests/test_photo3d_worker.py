@@ -119,3 +119,59 @@ def test_scene_and_fit(tmp_path, monkeypatch):
     assert np.allclose(fit["position"], [0.5, 0, -3.0], atol=0.1)
     assert fit["fit_error_m"] < 0.05 and fit["overlap"] < 0.12
     json.dumps(fit)
+
+
+def _street(h=240, w=360, cam_h=1.6, pitch_deg=-8.0):
+    """A street: road (y 0, |x| < 4), raised sidewalks (y 0.15, 4 < |x| < 8), shop fronts at x = +-8, sky above."""
+    fy = 0.5 / math.tan(math.radians(30))
+    fx = fy * h / w
+    c = np.array([0.0, cam_h, 0.0])
+    p = math.radians(pitch_deg)
+    f = np.array([0, math.sin(p), -math.cos(p)])
+    r = np.array([1.0, 0, 0])
+    dn = np.cross(f, r)
+    uu, vv = np.meshgrid((np.arange(w) + 0.5) / w, (np.arange(h) + 0.5) / h)
+    d = ((uu - 0.5) / fx)[..., None] * r + ((vv - 0.5) / fy)[..., None] * dn + f
+    best = np.full((h, w), np.inf)
+    lab = np.zeros((h, w), int)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for y, tag, keep in ((0.0, 1, lambda x: np.abs(x) < 4), (0.15, 2, lambda x: (np.abs(x) >= 4) & (np.abs(x) < 8))):
+            t = (y - c[1]) / d[..., 1]
+            x = c[0] + t * d[..., 0]
+            z = c[2] + t * d[..., 2]
+            ok = (t > 0) & keep(x) & (z > -80) & (t < best)
+            best[ok], lab[ok] = t[ok], tag
+        for xw in (-8.0, 8.0):
+            t = (xw - c[0]) / d[..., 0]
+            yy = c[1] + t * d[..., 1]
+            z = c[2] + t * d[..., 2]
+            ok = (t > 0) & (yy < 10) & (yy > 0.15) & (z > -80) & (t < best)
+            best[ok], lab[ok] = t[ok], 3
+    lo, hi = np.array([1.0, 0, -18.0]), np.array([3.5, 3.2, -6.0])  # a bus in the right lane
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t1, t2 = (lo - c) / d, (hi - c) / d
+    tn, tf = np.nanmax(np.minimum(t1, t2), -1), np.nanmin(np.maximum(t1, t2), -1)
+    ok = (tn < tf) & (tn > 0) & (tn < best)
+    best[ok], lab[ok] = tn[ok], 9
+    rel = d * best[..., None]
+    pts = np.stack([rel @ r, rel @ dn, rel @ f], -1).astype(np.float32)
+    pts[~np.isfinite(best)] = np.nan  # sky: no depth
+    img = np.zeros((h, w, 3), np.uint8)
+    for k, col in {0: (150, 190, 230), 1: (70, 70, 75), 2: (170, 165, 160), 3: (180, 120, 90), 9: (30, 90, 200)}.items():
+        img[lab == k] = col
+    return pts, lab, img, np.array([[fx, 0, 0.5], [0, fy, 0.5], [0, 0, 1]])
+
+
+def test_street_has_road_and_raised_sidewalks(tmp_path, monkeypatch):
+    pts, lab, img, k = _street()
+    res = _run(tmp_path, monkeypatch, pts, lab, img, k)
+    assert res["floor_found"] and abs(res["camera_height"] - 1.6) < 0.1
+    objs = {o["id"]: o for o in res["objects"]}
+    assert "floor" in objs and "floor_2" in objs, list(objs)
+    road = _verts(tmp_path / "out", objs["floor"])
+    assert np.abs(road[:, 1]).max() < 1e-3
+    side = _verts(tmp_path / "out", objs["floor_2"])
+    assert abs(np.median(side[:, 1]) - 0.15) < 0.05  # the kerb height
+    assert (np.abs(side[:, 0]) > 3).mean() > 0.9  # only where the sidewalk is, not over the road
+    bus = objs["box"]
+    assert abs(bus["position"][0] - 2.25) < 0.4 and bus["size"][1] > 2.5

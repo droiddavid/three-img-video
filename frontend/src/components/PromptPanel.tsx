@@ -96,7 +96,7 @@ export default function PromptPanel({
       className="panel prompt-panel"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!busy && prompt.trim()) onSubmit({ prompt, instructions, model, images, refine: refine && hasScene });
+        if (!busy && !busy3d && (prompt.trim() || images.length)) onSubmit({ prompt, instructions, model, images, refine: refine && hasScene });
       }}
     >
       <h2>Describe a scene</h2>
@@ -158,14 +158,10 @@ export default function PromptPanel({
       )}
       {images.length > 0 && (
         <div className="photo3d-box">
-          <button
-            type="button"
-            disabled={busy3d || busy}
-            title="Measures the photo itself (MoGe-2), cuts out each object (SAM 2) and builds the 3D scene from it"
-            onClick={() => onPhoto3D({ image: images[0], prompt, model, full3d })}
-          >
-            {busy3d ? 'Building 3D from photo…' : `Build 3D from photo #0 (measured)`}
-          </button>
+          <p className="hint">
+            With a picture, the stage is measured from photo #0 (depth, camera, every object), so it matches the
+            picture. The prompt names what's in it.
+          </p>
           <label className="check">
             <input type="checkbox" checked={full3d} onChange={(e) => onFull3d(e.target.checked)} />
             Full 3D objects, seen from all sides (Hunyuan3D in ComfyUI, about 1 min per object)
@@ -190,8 +186,8 @@ export default function PromptPanel({
         Change the current scene instead of starting over
       </label>
 
-      <button type="submit" className="primary" disabled={busy || !prompt.trim()}>
-        {busy ? 'Conceiving…' : refine && hasScene ? 'Update scene' : 'Build scene'}
+      <button type="submit" className="primary" disabled={busy || busy3d || (!prompt.trim() && !images.length)}>
+        {busy || busy3d ? 'Building…' : refine && hasScene ? 'Update scene' : images.length ? 'Build scene from photo #0' : 'Build scene'}
       </button>
     </form>
   );
