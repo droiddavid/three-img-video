@@ -156,7 +156,7 @@ def move_vehicles(script: Script, objects: list[dict], text: str, seconds: float
         w, h, l = (float(v) for v in (o.get("size") or CAR))
         actors[i] = a.model_copy(update={"facing": _facing(float((o.get("rotation") or [0, 0, 0])[1] or 0)),
                                          "start": [float(o["position"][0]), float(o["position"][2])],
-                                         "size": [min(w, l), h, max(w, l)]})
+                                         "size": [min(w, l), h, max(w, l)], "enters_from": None})
 
     # cast vehicles put down anywhere on a road: into the nearest traffic lane, queued behind what is there
     def lane_spans(r: dict, x: float, skip: str) -> list[tuple[float, float]]:
@@ -193,7 +193,7 @@ def move_vehicles(script: Script, objects: list[dict], text: str, seconds: float
             lz -= ln["dir"] * (half + 1.0)
         x, z = streets.to_world(r, ln["x"], lz)
         yaw = math.degrees(streets._rot(r)) + (0 if ln["dir"] > 0 else 180)
-        actors[i] = a.model_copy(update={"start": [round(x, 2), round(z, 2)], "facing": _facing(yaw)})
+        actors[i] = a.model_copy(update={"start": [round(x, 2), round(z, 2)], "facing": _facing(yaw), "enters_from": None})
 
     by_actor = {a.id: a for a in actors}
     taken = {a.replaces for a in actors if a.replaces}
@@ -250,7 +250,7 @@ def move_vehicles(script: Script, objects: list[dict], text: str, seconds: float
                 k += 1
                 x, z = streets.to_world(r, ln["x"], pos)
                 yaw = math.degrees(streets._rot(r)) + (0 if ln["dir"] > 0 else 180)
-                b = b.model_copy(update={"start": [round(x, 2), round(z, 2)], "facing": _facing(yaw)})
+                b = b.model_copy(update={"start": [round(x, 2), round(z, 2)], "facing": _facing(yaw), "enters_from": None})
                 by_actor[b.id] = b
                 actors = [b if x_.id == b.id else x_ for x_ in actors]
         how = {"slow": " slowly", "fast": " fast"}.get(speed, "")

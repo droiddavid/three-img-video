@@ -217,8 +217,11 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     st.seat = { id: seat.id, slot: seat.slot, front: seat.front };
   };
 
-  /** The walkable spot at the given edge of the stage, as the camera sees it. */
-  const edgeSpot = (edge: string, i: number): [number, number] => {
+  /** Where someone who "comes in from the left / right / back / front" starts: that side, as the camera sees it, a
+   * short way from where they are going (or from the middle of the stage) — never the far rim of a ground that runs
+   * to the horizon. */
+  const ENTER_M = 12;
+  const edgeSpot = (edge: string, i: number, near?: [number, number] | null): [number, number] => {
     let mx = 0, mz = 0, n = 0;
     for (let k = 0; k < nav.nz; k++) for (let j = 0; j < nav.nx; j++) if (nav.free[nav.idx(j, k)]) {
       const [x, z] = nav.centre(j, k);
@@ -226,6 +229,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     }
     if (!n) return [0, 0];
     mx /= n; mz /= n;
+    if (near) [mx, mz] = near;
     const dir: [number, number] = edge === 'left' ? [-camR[0], -camR[1]] : edge === 'right' ? camR
       : edge === 'back' ? camF : [-camF[0], -camF[1]];
     const across: [number, number] = edge === 'left' || edge === 'right' ? camF : camR;
@@ -233,6 +237,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
     for (let k = 0; k < nav.nz; k++) for (let j = 0; j < nav.nx; j++) if (nav.free[nav.idx(j, k)]) {
       const [x, z] = nav.centre(j, k);
       const dx = x - mx, dz = z - mz;
+      if (dx * dx + dz * dz > ENTER_M * ENTER_M) continue;
       const off = dx * across[0] + dz * across[1] - (i % 2 ? 0.5 : -0.5) * Math.floor((i + 1) / 2) * 0.7;
       const sc = dx * dir[0] + dz * dir[1] - 0.35 * Math.abs(off);
       if (sc > bs) {
@@ -241,6 +246,16 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
       }
     }
     return best;
+  };
+
+  /** The first place an actor heads for (a scene object or a floor point), if the script gives one. */
+  const firstGoal = (id: string): [number, number] | null => {
+    for (const x of script.actions) {
+      if (x.actor !== id) continue;
+      if (x.target && fp(x.target)) return [fp(x.target)!.cx, fp(x.target)!.cz];
+      if (x.at) return [x.at[0], x.at[1]];
+    }
+    return null;
   };
 
   // starting places
@@ -258,7 +273,7 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
         vp = [was.cx, was.cz];
         const along = was.hx >= was.hz ? Math.atan2(Math.cos(was.a), -Math.sin(was.a)) : was.a;
         vyaw = Math.abs(angDiff(along, vyaw)) <= Math.PI / 2 ? along : along + Math.PI;
-      } else if (a.enters_from) vp = edgeSpot(a.enters_from, i);
+      } else if (a.enters_from) vp = edgeSpot(a.enters_from, i, firstGoal(a.id));
       else if (a.start_near && fp(a.start_near)) vp = [fp(a.start_near)!.cx, fp(a.start_near)!.cz];
       states.set(a.id, { pos: vp, yaw: vyaw, t: 0, sit: -1, holding: null, seat: null, y: 0 });
       tracks.set(a.id, []);
@@ -288,14 +303,16 @@ export function compile(script: Script, nav: NavGrid, objectHeights: Map<string,
       occupy(st, seat);
     } else {
       if (a.enters_from) {
-        p = edgeSpot(a.enters_from, i);
+        p = edgeSpot(a.enters_from, i, firstGoal(a.id));
         // face into the stage
         let mx = 0, mz = 0, n = 0;
         for (let k = 0; k < nav.nz; k += 2) for (let j = 0; j < nav.nx; j += 2) if (nav.free[nav.idx(j, k)]) {
           const c = nav.centre(j, k);
           mx += c[0]; mz += c[1]; n++;
         }
-        if (n) yaw = yawTo(p, [mx / n, mz / n], yaw);
+        const goal = firstGoal(a.id);
+        if (goal) yaw = yawTo(p, goal, yaw); // towards where they are going
+        else if (n) yaw = yawTo(p, [mx / n, mz / n], yaw);
       } else if (a.start_near && fp(a.start_near)) p = nav.approach(fp(a.start_near)!, p, 0.5);
       else if (a.start_near && states.has(a.start_near)) {
         const o = states.get(a.start_near)!.pos;
